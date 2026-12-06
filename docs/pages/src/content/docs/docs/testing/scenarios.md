@@ -49,7 +49,7 @@ The run has a tab of its own: on the left the scenarios it runs, in order (click
 - **One report**: **Export** saves all of it as JSON or JUnit XML, and the values each scenario ended with show under its own **Variables**.
 - **Stop** ends the scenario in progress and leaves out the ones after it.
 
-From a terminal: [`zorvik run --scenario-folder`](../../cli/run/#--scenario-folder). AI agents: `run_scenario` with `folder`.
+From a terminal: [`zorvik run --scenario-folder`](../../cli/run/#scenario-folder). AI agents: `run_scenario` with `folder`.
 
 ## The scenario tab
 
