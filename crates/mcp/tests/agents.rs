@@ -880,6 +880,35 @@ async fn agent_keeps_scenarios_in_folders() {
     assert!(err && text.contains("Shops/EU/Smoke, Shops/US/Smoke"), "{text}");
     let (err, run, text) = agent.call("run_scenario", json!({ "name": "Shops/EU/Smoke", "waitSeconds": 30 })).await;
     assert!(!err && run["summary"]["passed"] == true, "{text}");
+    // A whole folder, one scenario after the other; a step that sends its request changed.
+    let (err, run, text) = agent.call("run_scenario", json!({ "folder": "shops", "waitSeconds": 30 })).await;
+    assert!(!err && run["summary"]["passed"] == true && run["summary"]["requests"] == 2, "{text}");
+    let steps: Vec<(&str, &str)> = run["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| Some((s["step"].as_str()?, s["name"].as_str()?)))
+        .collect();
+    assert_eq!(steps, [("0", "Smoke"), ("0>steps/0", "Ping"), ("1", "smoke"), ("1>steps/0", "Ping")], "{text}");
+    let (err, _, text) = agent.call("run_scenario", json!({ "folder": "Nope" })).await;
+    assert!(err && text.contains("no folder 'Nope'"), "{text}");
+    let (err, _, text) = agent.call("run_scenario", json!({ "folder": "Shops", "name": "Smoke" })).await;
+    assert!(err && text.contains("not both"), "{text}");
+    let change = json!({ "method": "POST", "headers": [{ "key": "X-Step", "value": "2" }], "body": { "type": "json", "text": "{\"n\": 2}" } });
+    let changed = json!({ "steps": [{ "type": "request", "request": "Ping.yaml", "change": change,
+        "checks": [{ "path": "$.method", "value": "POST" }, { "path": "$.body", "value": "{\"n\": 2}" }] }] });
+    let (err, _, text) = agent.call("save_scenario", json!({ "name": "Changed", "scenario": changed })).await;
+    assert!(!err, "{text}");
+    let (err, run, text) = agent.call("run_scenario", json!({ "name": "Changed", "waitSeconds": 30 })).await;
+    assert!(!err && run["summary"]["passed"] == true, "{text}");
+    let (_, read, text) = agent.call("read_scenario", json!({ "name": "Changed" })).await;
+    assert_eq!(read["scenario"]["steps"][0]["change"]["headers"][0]["key"], "X-Step", "{text}");
+    let bad = json!({ "steps": [{ "type": "request", "request": "Ping.yaml", "change": { "bodi": {}, "body": { "txt": "" } } }] });
+    let (err, _, text) = agent.call("save_scenario", json!({ "name": "Bad", "scenario": bad })).await;
+    assert!(err && text.contains("`scenario.steps[0].change.bodi`") && text.contains("change.body.txt"), "{text}");
+    let (err, _, text) = agent.call("delete_items", json!({ "scenarios": ["Changed"] })).await;
+    assert!(!err, "{text}");
+
     // A scenario that runs one in a folder, by its id.
     let all = json!({ "steps": [{ "type": "scenario", "scenario": "Shops/US/Smoke" }] });
     let (err, _, text) = agent.call("save_scenario", json!({ "name": "All", "scenario": all })).await;

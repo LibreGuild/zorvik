@@ -23,8 +23,8 @@ pub use import::{ImportError, ImportSummary, ImportedCollection, ImportedItem};
 pub use loadtest::*;
 pub use model::*;
 pub use scenario::{
-    Branch, CompareOp, Condition, Retry, Rule, Scenario, ScenarioNode, Step, StepAction, StepAsk, StepCall, StepCheck,
-    StepForEach, StepIf, StepKind, StepOutput, StepParallel, StepRepeat, StepRequest, StepScript, StepSet, StepStop,
-    StepValue, StepWait, StopWhat, ValueFrom,
+    Branch, CompareOp, Condition, RequestChange, Retry, Rule, Scenario, ScenarioNode, Step, StepAction, StepAsk,
+    StepCall, StepCheck, StepForEach, StepIf, StepKind, StepOutput, StepParallel, StepRepeat, StepRequest, StepScript,
+    StepSet, StepStop, StepValue, StepWait, StopWhat, ValueFrom,
 };
 pub use server::*;

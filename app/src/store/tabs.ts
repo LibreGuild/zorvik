@@ -20,6 +20,7 @@ import { onEvent } from "../lib/events";
 import { SOCKET_KINDS, STREAM_KINDS } from "../lib/http";
 import { newId } from "../lib/ids";
 import { api, errorMessage, RpcError } from "../lib/rpc";
+import { tidyChanges } from "../components/scenarios/model";
 import { confirm } from "./dialogs";
 import { isSubscription } from "./graphql";
 import { toast } from "./toasts";
@@ -123,6 +124,8 @@ export interface RunnerTab {
   folder: string;
   /** The folder's (or workspace's) name when the tab opened. */
   name: string;
+  /** A run of the scenarios in a folder of scenarios (`folder` is its id; "" = all of them). */
+  scenarios?: boolean;
   /** Narrow windows show one pane at a time. */
   pane?: "settings" | "results";
 }
@@ -553,14 +556,17 @@ export function openDocs(topic: string | null = null) {
   if (tab) updateToolState(tab.id, (s) => ({ ...s, topic, at: Date.now() }));
 }
 
-/** Open the runner for a folder ("" = the whole collection), or switch to its tab. */
-export function openRunner(folder: string, name: string, { activate = true } = {}) {
-  const existing = get().tabs.find((t) => isRunnerTab(t) && t.folder === folder);
+/**
+ * Open the runner for a folder ("" = the whole collection), or switch to its tab. With
+ * `scenarios`: the runner of a folder of scenarios ("" = all of them).
+ */
+export function openRunner(folder: string, name: string, { activate = true, scenarios = false } = {}) {
+  const existing = get().tabs.find((t) => isRunnerTab(t) && t.folder === folder && !!t.scenarios === scenarios);
   if (existing) {
     if (activate) set({ activeId: existing.id });
     return existing.id;
   }
-  const tab: RunnerTab = { type: "runner", id: newId(), folder, name };
+  const tab: RunnerTab = { type: "runner", id: newId(), folder, name, ...(scenarios ? { scenarios } : {}) };
   set((s) => ({ tabs: [...s.tabs, tab], activeId: activate || !s.activeId ? tab.id : s.activeId }));
   return tab.id;
 }
@@ -784,7 +790,8 @@ async function saveVariablesTab(tab: VariablesTab): Promise<boolean> {
 }
 
 async function saveScenarioTab(tab: ScenarioTab): Promise<boolean> {
-  const draft = tab.draft;
+  // As the file will have it, so the tab and the file stay the same.
+  const draft = tidyChanges(tab.draft);
   if (!draft.name.trim()) {
     toast("info", "Give the scenario a name first");
     return false;
@@ -803,7 +810,7 @@ async function saveScenarioTab(tab: ScenarioTab): Promise<boolean> {
         throw e;
       });
     }
-    updateScenarioTab(tab.id, () => ({ scenarioId: newId, saved: structuredClone(draft), orphaned: false }));
+    updateScenarioTab(tab.id, (t) => ({ scenarioId: newId, saved: structuredClone(draft), orphaned: false, ...(t.draft === tab.draft ? { draft } : {}) }));
     for (const h of scenarioSavedHandlers) h(tab.scenarioId, newId);
     return true;
   } catch (e) {
@@ -1399,6 +1406,7 @@ export function onItemMoved(oldPath: string, newPath: string) {
   const moved = (path: string) => (path === oldPath ? newPath : path.startsWith(`${oldPath}/`) ? newPath + path.slice(oldPath.length) : path);
   set((s) => ({
     tabs: s.tabs.map((t) => {
+      if (isRunnerTab(t) && t.scenarios) return t;
       if (isRunnerTab(t) && t.folder) return moved(t.folder) === t.folder ? t : { ...t, folder: moved(t.folder) };
       if (!isRequestTab(t) || !t.path) return t;
       if (t.path === oldPath) return { ...t, path: newPath };
@@ -1436,7 +1444,7 @@ type PersistedTab =
   | { type: "loadTest"; id: string; testId: string; draft?: LoadTest }
   | { type: "scenario"; id: string; scenarioId: string; draft?: Scenario }
   | { type: "variables"; id: string; scope: VariablesTab["scope"]; envId?: string }
-  | { type: "runner"; id: string; folder: string; name: string }
+  | { type: "runner"; id: string; folder: string; name: string; scenarios?: boolean }
   | { type: "tool"; id: string; tool: string };
 
 const storageKey = (wsPath: string) => `zv:tabs:${wsPath}`;
@@ -1463,7 +1471,7 @@ export async function restoreTabs(wsPath: string) {
       continue;
     }
     if (p.type === "runner") {
-      tabs.push({ type: "runner", id: p.id, folder: p.folder, name: p.name });
+      tabs.push({ type: "runner", id: p.id, folder: p.folder, name: p.name, ...(p.scenarios ? { scenarios: true } : {}) });
       continue;
     }
     if (p.type === "server") {
@@ -1518,7 +1526,7 @@ function sameTarget(a: AnyTab, b: AnyTab): boolean {
   if (isServerTab(a) && isServerTab(b)) return a.serverId === b.serverId;
   if (isLoadTestTab(a) && isLoadTestTab(b)) return a.testId === b.testId;
   if (isToolTab(a) && isToolTab(b)) return a.tool === b.tool;
-  if (isRunnerTab(a) && isRunnerTab(b)) return a.folder === b.folder;
+  if (isRunnerTab(a) && isRunnerTab(b)) return a.folder === b.folder && !!a.scenarios === !!b.scenarios;
   return false;
 }
 
@@ -1531,7 +1539,7 @@ function persistTabs() {
   const { tabs, activeId } = get();
   const persisted: PersistedTab[] = tabs.map((t): PersistedTab => {
     if (isToolTab(t)) return { type: "tool", id: t.id, tool: t.tool };
-    if (isRunnerTab(t)) return { type: "runner", id: t.id, folder: t.folder, name: t.name };
+    if (isRunnerTab(t)) return { type: "runner", id: t.id, folder: t.folder, name: t.name, ...(t.scenarios ? { scenarios: true } : {}) };
     if (isServerTab(t)) return { type: "server", id: t.id, serverId: t.serverId, ...(isDirty(t) ? { draft: t.draft } : {}) };
     if (isLoadTestTab(t)) return { type: "loadTest", id: t.id, testId: t.testId, ...(isDirty(t) ? { draft: t.draft } : {}) };
     if (isScenarioTab(t)) return { type: "scenario", id: t.id, scenarioId: t.scenarioId, ...(isDirty(t) ? { draft: t.draft } : {}) };

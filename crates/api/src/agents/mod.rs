@@ -219,6 +219,9 @@ pub enum AgentEvent {
     /// A scenario run the agent started.
     #[serde(rename_all = "camelCase")]
     ScenarioRun { id: String, run: RunStarted },
+    /// A run of a folder of scenarios the agent started ("" = all of them).
+    #[serde(rename_all = "camelCase")]
+    ScenarioFolderRun { folder: String, run: RunStarted },
     /// A live connection the agent opened: shown in a tab, live. `opened` is what
     /// connecting returned (`StreamOpened` for WebSocket, `SocketOpened` for the others).
     #[serde(rename_all = "camelCase")]

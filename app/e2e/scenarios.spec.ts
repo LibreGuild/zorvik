@@ -266,3 +266,93 @@ test("scenarios are kept in folders, inside each other, and still run each other
   await expect(list.getByRole("treeitem")).toHaveCount(2);
   await expect(list.getByTestId("scenario-folder-E2E Shop")).toBeVisible();
 });
+
+test("a step sends its request with another body and method; a folder runs all of its scenarios", async ({ page }) => {
+  test.setTimeout(120_000);
+  const read = (rel: string) => {
+    const file = path.join(WORKSPACE, "scenarios", rel);
+    return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  };
+  const name = async (value: string, confirm: string) => {
+    await page.getByRole("textbox").last().fill(value);
+    await page.getByRole("button", { name: confirm, exact: true }).click();
+  };
+  await page.getByRole("button", { name: "New", exact: true }).click();
+  await page.getByRole("menuitem", { name: "New folder" }).click();
+  await name("E2E suite requests", "Create");
+  await requestIn(page, "E2E suite requests", "Echo order", `${HTTP}/echo?from=saved`);
+
+  await page.getByTestId("rail-scenarios").click();
+  const list = page.getByTestId("scenarios-list");
+  await list.getByLabel("New scenario").click();
+  await page.getByRole("menuitem", { name: "New folder" }).click();
+  await name("E2E Suite", "Create");
+  const folder = list.getByTestId("scenario-folder-E2E Suite");
+  // Nothing in it yet: nothing to run.
+  await folder.click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "Run all" })).toBeDisabled();
+  await page.getByRole("menuitem", { name: "New scenario" }).click();
+  await name("Order", "Create");
+
+  // The saved request is a GET without a body: this step posts one.
+  await page.getByTestId("scenario-add-request-steps").click();
+  await page.getByPlaceholder("Search requests").fill("Echo order");
+  await page.getByRole("option", { name: /Echo order/ }).click();
+  await page.keyboard.press("Escape");
+  const step = page.getByTestId("scenario-step").first();
+  await step.getByTestId("scenario-step-title").click();
+  const changes = step.getByTestId("scenario-changes");
+  await changes.getByRole("button", { name: "Another body" }).click();
+  await changes.getByTestId("scenario-change-body").locator(".cm-content").fill('{"sku": "{{sku}}"}');
+  // The new body's variable is offered as an input.
+  await step.getByRole("button", { name: "+ sku" }).click();
+  await step.getByLabel("Input 1 value").fill("A-1");
+  await changes.getByRole("button", { name: "Another URL or method" }).click();
+  await changes.getByLabel("Method for this step").selectOption("POST");
+  await changes.getByRole("button", { name: "Headers" }).click();
+  await changes.getByLabel("Header 1 name").fill("X-Step");
+  await changes.getByLabel("Header 1 value").fill("one");
+  await page.keyboard.press("ControlOrMeta+s");
+  await expect.poll(() => read("E2E Suite/Order.yaml")).toContain("method: POST");
+  expect(read("E2E Suite/Order.yaml")).toContain("change:");
+  expect(read("E2E Suite/Order.yaml")).toContain("{{sku}}");
+  expect(fs.readFileSync(path.join(WORKSPACE, "requests", "E2E suite requests", "Echo order.yaml"), "utf8")).not.toContain("POST");
+
+  await page.keyboard.press("ControlOrMeta+Enter");
+  await expect(page.getByText("“Order” passed").last()).toBeVisible({ timeout: 20_000 });
+  const sent = page.getByTestId("runner-result").first();
+  await expect(sent).toContainText("POST");
+  await sent.getByRole("button").first().click();
+  await page.getByTestId("runner-result-details").getByRole("button", { name: "Request", exact: true }).click();
+  await expect(page.getByTestId("runner-result-details")).toContainText('"sku": "A-1"');
+  await expect(page.getByTestId("runner-result-details")).toContainText("X-Stepone");
+
+  // A second scenario in the folder, then all of them from the folder's menu.
+  await folder.click({ button: "right" });
+  await page.getByRole("menuitem", { name: "New scenario" }).click();
+  await name("Values", "Create");
+  await page.getByTestId("scenario-add-step-steps").click();
+  await page.getByRole("menuitem", { name: "Set values" }).click();
+  await page.getByTestId("scenario-step").first().getByLabel("Value 1 name").fill("done");
+  await page.getByTestId("scenario-step").first().getByLabel("Value 1 value").fill("yes");
+  await page.keyboard.press("ControlOrMeta+s");
+  await expect.poll(() => read("E2E Suite/Values.yaml")).toContain("key: done");
+
+  await folder.click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Run all" }).click();
+  const view = page.getByTestId("scenario-folder-view");
+  await expect(view).toBeVisible();
+  await expect(view.getByTestId("scenario-folder-item")).toHaveCount(2);
+  await expect(page.getByText("“E2E Suite” passed").last()).toBeVisible({ timeout: 20_000 });
+  const rows = view.getByTestId("runner-result");
+  await expect(rows).toHaveCount(4);
+  await expect(rows.nth(0)).toContainText("Order");
+  await expect(rows.nth(1)).toContainText("Echo order");
+  await expect(rows.nth(2)).toContainText("Values");
+  await expect(view.getByTestId("runner-iteration")).toContainText("2 scenarios · 2 steps");
+  // Again with the Run button; a scenario of the list opens its tab.
+  await view.getByTestId("scenario-folder-start").click();
+  await expect(page.getByText("“E2E Suite” passed")).toHaveCount(2, { timeout: 20_000 });
+  await view.getByTestId("scenario-folder-item").first().click();
+  await expect(page.getByTestId("scenario-folders")).toHaveText("E2E Suite /");
+});

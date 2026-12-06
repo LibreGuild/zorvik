@@ -13,6 +13,7 @@ import {
   renameScenario,
   renameScenarioFolder,
   runScenario,
+  runScenarioFolderFromList,
   scenarioFolderKey,
   scenarioFromFolder,
   useScenarios,
@@ -33,6 +34,14 @@ const draggedNode = (e: React.DragEvent): ScenarioNode | null => {
     return null;
   }
 };
+
+/** "Run all": every scenario in the folder ("" = all of them), one after the other, in a tab of its own. */
+const runEntry = (folder: string, name: string, count: number): MenuEntry => ({
+  label: "Run all",
+  icon: <Play size={14} />,
+  disabled: count === 0,
+  onSelect: () => void runScenarioFolderFromList(folder, name),
+});
 
 const newEntries = (folder: string): MenuEntry[] => [
   { label: "New scenario", icon: <Workflow size={14} />, onSelect: () => void newScenarioPrompt(folder) },
@@ -57,6 +66,8 @@ export function ScenariosList() {
   const [dropRoot, setDropRoot] = useState(false);
   const q = query.trim().toLowerCase();
   const nodes = useMemo(() => filterScenarios(tree, q), [tree, q]);
+  const all = useMemo(() => flattenScenarios(tree).length, [tree]);
+  const entries = useMemo(() => [...newEntries(""), { separator: true as const }, runEntry("", "All scenarios", all)], [all]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="scenarios-list">
@@ -78,10 +89,10 @@ export function ScenariosList() {
               <Plus size={15} />
             </button>
           }
-          entries={newEntries("")}
+          entries={entries}
         />
       </div>
-      <ContextMenu entries={newEntries("")}>
+      <ContextMenu entries={entries}>
         {/* Dropped on the list itself (below the rows): to the end of the top level. */}
         <div
           className={cx("min-h-0 flex-1 overflow-auto px-1.5 pb-6", dropRoot && "bg-accent-soft")}
@@ -109,7 +120,7 @@ export function ScenariosList() {
                     Run saved requests one after the other as steps: pass a value from one response to the next request, check what comes back, branch and loop.
                     Scenarios are saved in the workspace, in folders if you like.
                   </span>
-                  <span className="text-faint">Tip: right-click a folder of the collection and choose “New scenario…”.</span>
+                  <span className="text-faint">Tip: right-click a folder of the collection and choose “New scenario…”, or describe the flow to your AI coding agent: it builds and runs scenarios here (AI agents in the sidebar).</span>
                   <button className="text-accent hover:underline" onClick={() => void newScenarioPrompt()}>
                     New scenario
                   </button>
@@ -174,6 +185,8 @@ function ScenarioTreeRow({ node, depth, index, forceOpen }: { node: ScenarioNode
   if (!folder) return <ScenarioRow node={node} {...row} />;
   const count = flattenScenarios(node.children ?? []).length;
   const entries: MenuEntry[] = [
+    runEntry(node.id, node.name, count),
+    { separator: true },
     ...newEntries(node.id),
     { separator: true },
     { label: "Rename…", icon: <Pencil size={14} />, onSelect: () => void renameScenarioFolder(node) },

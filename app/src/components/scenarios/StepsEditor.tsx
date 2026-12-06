@@ -28,11 +28,14 @@ import {
   Variable,
   Workflow,
 } from "lucide-react";
+import type { Body } from "../../bindings/Body";
+import type { Request } from "../../bindings/Request";
+import type { RequestChange } from "../../bindings/RequestChange";
 import type { Scenario } from "../../bindings/Scenario";
 import type { ScenarioNode } from "../../bindings/ScenarioNode";
 import type { Step } from "../../bindings/Step";
 import type { TreeNode } from "../../bindings/TreeNode";
-import { methodColor, methodLabel } from "../../lib/http";
+import { METHODS, methodColor, methodLabel } from "../../lib/http";
 import { api } from "../../lib/rpc";
 import { useScenarios } from "../../store/scenarios";
 import { openRequest } from "../../store/tabs";
@@ -40,9 +43,11 @@ import { useWorkspace } from "../../store/workspace";
 import { CodeEditor } from "../CodeEditor";
 import { flattenRequests, type RequestEntry } from "../loadtests/model";
 import { RequestPicker } from "../loadtests/TargetsEditor";
+import { BodyEditor } from "../request/BodyEditor";
 import { LocalVariables } from "../VarInput";
 import { Button, Checkbox, cx, IconButton, Input, Menu, type MenuEntry, NumberInput } from "../ui";
 import {
+  applyChange,
   duplicateStep,
   editStep,
   folderNames,
@@ -59,6 +64,7 @@ import {
   stepProblem,
   stepTitle,
   type StepType,
+  tidyChange,
   valuesAt,
 } from "./model";
 import { ChecksEditor, ConditionEditor, FieldLabel, Option, OutputsEditor, selectClass, ValueInput, ValuesEditor } from "./StepFields";
@@ -594,29 +600,124 @@ function StepBody({ step, path, update, title }: { step: Step; path: string; upd
   }
 }
 
-/** The `{{variables}}` a saved request uses (read when its step opens). */
-function useRequestVariables(path: string): string[] {
-  const [names, setNames] = useState<string[]>([]);
+/** A step's saved request (read when the step opens). */
+function useSavedRequest(path: string): Request | null {
+  const [request, setRequest] = useState<Request | null>(null);
   useEffect(() => {
     let alive = true;
-    setNames([]);
+    setRequest(null);
     if (path) {
       api
         .readRequest(path)
-        .then((request) => alive && setNames(requestVariables(request)))
+        .then((found) => alive && setRequest(found))
         .catch(() => {});
     }
     return () => {
       alive = false;
     };
   }, [path]);
-  return names;
+  return request;
+}
+
+const NOTHING = () => {};
+
+/** What a step sends differently from its saved request: another body, URL, method or headers. */
+function ChangeEditor({ change, saved, onChange }: { change: RequestChange | undefined; saved: Request | null; onChange: (change: RequestChange | undefined) => void }) {
+  const set = (patch: Partial<RequestChange>) => onChange(tidyChange({ ...change, ...patch }));
+  const address = change?.url !== undefined || !!change?.method;
+  const body = change?.body;
+  // Another method or body is for what is sent over HTTP; a gRPC call, a socket or an MCP server takes another address and headers.
+  const http = !saved || (saved.kind ?? "http") === "http" || saved.kind === "sse";
+  // A new body starts as the saved one, to change from there.
+  const startBody = (): Body => (saved?.body && saved.body.type !== "none" ? structuredClone(saved.body) : { type: "json", text: "" });
+  const remove = (label: string, patch: Partial<RequestChange>) => (
+    <button className="shrink-0 text-[11.5px] text-muted hover:text-danger" aria-label={`Use the request's own ${label}`} title={`Use the request's own ${label}`} onClick={() => set(patch)}>
+      Remove
+    </button>
+  );
+  return (
+    <div className="flex flex-col gap-1.5" data-testid="scenario-changes">
+      <FieldLabel hint="What this step sends differently. The saved request stays as it is.">Changes</FieldLabel>
+      {address && (
+        <div className="flex items-center gap-1.5" data-testid="scenario-change-url">
+          {(http || change?.method) && (
+            <select aria-label="Method for this step" value={change?.method ?? ""} onChange={(e) => set({ method: e.target.value || undefined })} className={cx(selectClass, "w-[124px] shrink-0")}>
+              <option value="">Same method</option>
+              {[...(http ? METHODS : []), ...(change?.method && !(http && (METHODS as readonly string[]).includes(change.method)) ? [change.method] : [])].map((m) => (
+                <option key={m}>{m}</option>
+              ))}
+            </select>
+          )}
+          <div className="min-w-0 flex-1">
+            <ValueInput value={change?.url ?? ""} onChange={(url) => set({ url })} placeholder={saved?.url ? `Same URL: ${saved.url}` : "Another URL, with its query"} label="URL for this step" />
+          </div>
+          {remove("URL and method", { url: undefined, method: undefined })}
+        </div>
+      )}
+      {change?.headers && (
+        <ValuesEditor
+          values={change.headers}
+          onChange={(headers) => set({ headers: headers.length ? headers : undefined })}
+          what="Header"
+          keyPlaceholder="Header"
+          valuePlaceholder="value or {{variable}}"
+          add="Add header"
+        />
+      )}
+      {body && (
+        <div className="flex flex-col gap-1" data-testid="scenario-change-body">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] text-faint">Sent instead of the request's body</span>
+            {remove("body", { body: undefined })}
+          </div>
+          {body.type === "graphql" ? (
+            <>
+              <div className="h-40 overflow-hidden rounded-lg border border-line">
+                <CodeEditor value={body.graphql?.query ?? ""} onChange={(query) => set({ body: { ...body, graphql: { ...body.graphql, query } } })} placeholder="query { … }" />
+              </div>
+              <div className="h-24 overflow-hidden rounded-lg border border-line">
+                <CodeEditor
+                  value={body.graphql?.variables ?? ""}
+                  onChange={(variables) => set({ body: { ...body, graphql: { query: "", ...body.graphql, variables: variables || undefined } } })}
+                  language="json"
+                  placeholder="Variables, as JSON"
+                />
+              </div>
+            </>
+          ) : (
+            <div className="h-60 overflow-hidden rounded-lg border border-line">
+              <BodyEditor body={body} onChange={(next) => set({ body: next })} onSubmit={NOTHING} />
+            </div>
+          )}
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-1.5">
+        {!body && http && (
+          <Button size="sm" variant="ghost" icon={<Plus size={12} />} onClick={() => set({ body: startBody() })}>
+            Another body
+          </Button>
+        )}
+        {!address && (
+          <Button size="sm" variant="ghost" icon={<Plus size={12} />} onClick={() => set({ url: "" })}>
+            {http ? "Another URL or method" : "Another URL"}
+          </Button>
+        )}
+        {!change?.headers && (
+          <Button size="sm" variant="ghost" icon={<Plus size={12} />} onClick={() => set({ headers: [{ key: "", value: "" }] })}>
+            Headers
+          </Button>
+        )}
+      </div>
+    </div>
+  );
 }
 
 function RequestBody({ step, path, set, title }: { step: Extract<Step, { type: "request" }>; path: string; set: (patch: Record<string, unknown>) => void; title: string }) {
   const ed = useEditor();
   const entry = ed.requests.get(step.request);
-  const uses = useRequestVariables(step.request);
+  const saved = useSavedRequest(step.request);
+  // As this step sends it: a body it replaces no longer asks for the saved body's variables.
+  const uses = useMemo(() => (saved ? requestVariables(applyChange(saved, step.change)) : []), [saved, step.change]);
   const defined = useWorkspace((s) => s.variables);
   const known = useContext(LocalVariables);
   // What the request uses that nothing gives a value yet: offered as inputs.
@@ -650,6 +751,7 @@ function RequestBody({ step, path, set, title }: { step: Extract<Step, { type: "
           }
         />
       </div>
+      <ChangeEditor change={step.change} saved={saved} onChange={(change) => set({ change })} />
       <div className="flex flex-col gap-1">
         <FieldLabel hint="Values for this step only. They win over every other variable of the same name.">Inputs</FieldLabel>
         <ValuesEditor values={step.inputs ?? []} onChange={(inputs) => set({ inputs: inputs.length ? inputs : undefined })} what="Input" add="Add input" suggest={unset} />

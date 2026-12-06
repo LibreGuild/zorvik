@@ -782,3 +782,151 @@ async fn folders_keep_scenarios_in_order_and_steps_follow_them() {
         assert!(h.api.call("scenario.read", json!({ "id": "Shop/Log on" })).await.is_err());
     }
 }
+
+#[tokio::test]
+async fn a_step_changes_what_its_request_sends_and_the_saved_request_stays() {
+    let h = Harness::new().await;
+    let saved = json!({ "name": "Order", "method": "POST", "url": "{{base}}/echo?from=saved",
+        "headers": [{ "key": "X-Kind", "value": "saved" }, { "key": "X-Keep", "value": "yes" }],
+        "body": { "type": "json", "text": "{\"sku\": \"{{sku}}\"}" } });
+    h.ok("request.create", json!({ "parent": "", "request": saved })).await;
+    let id = h
+        .scenario(json!({ "name": "Orders", "variables": [{ "key": "sku", "value": "A1" }, { "key": "qty", "value": 3 }], "steps": [
+            { "type": "request", "name": "As saved", "request": "Order.yaml",
+              "outputs": [{ "variable": "first", "path": "$.body" }] },
+            { "type": "request", "name": "Another body", "request": "Order.yaml",
+              "change": { "body": { "type": "json", "text": "{\"bulk\": [{\"sku\": \"{{sku}}\", \"qty\": {{qty}}}]}" },
+                          "headers": [{ "key": "x-kind", "value": "changed" }, { "key": "X-New", "value": "{{sku}}" }] },
+              "outputs": [{ "variable": "second", "path": "$.body" }],
+              "checks": [{ "path": "$.args.from", "value": "saved" }] },
+            { "type": "request", "name": "Another address", "request": "Order.yaml",
+              "change": { "method": "PUT", "url": "{{base}}/echo?from=step&sku={{sku}}", "body": { "type": "none" } },
+              "checks": [{ "path": "$.method", "value": "PUT" }, { "path": "$.args.from", "value": "step" }, { "path": "$.bodyLength", "value": 0 }] },
+        ] }))
+        .await;
+    let started = h.ok("scenario.run", json!({ "id": id })).await;
+    let run_id = started["runId"].as_str().unwrap().to_string();
+    let summary = h.finished(&run_id).await;
+    let results = h.results(&run_id);
+    assert_eq!(summary["passed"], true, "{results:#?}");
+    assert_eq!(
+        h.values(&id).await,
+        ["first={\"sku\": \"A1\"}", "qty=3", "second={\"bulk\": [{\"sku\": \"A1\", \"qty\": 3}]}", "sku=A1"]
+    );
+    // The headers of the second step: the one it names replaced (any case), the others kept.
+    let details = h.ok("runner.details", json!({ "runId": run_id, "seq": 2 })).await;
+    let header = |name: &str| -> Vec<String> {
+        let headers = details["requestHeaders"].as_array().unwrap().iter();
+        let named = headers.filter(|h| h["name"].as_str().unwrap().eq_ignore_ascii_case(name));
+        named.map(|h| h["value"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(
+        (header("X-Kind"), header("X-Keep"), header("X-New")),
+        (vec!["changed".into()], vec!["yes".into()], vec!["A1".to_string()])
+    );
+    assert_eq!(results[2]["method"], "PUT");
+    assert!(results[2]["url"].as_str().unwrap().ends_with("/echo?from=step&sku=A1"));
+    // The saved request is as it was.
+    let request = h.ok("request.read", json!({ "path": "Order.yaml" })).await;
+    assert_eq!(
+        (request["method"].clone(), request["body"]["text"].clone()),
+        (json!("POST"), json!("{\"sku\": \"{{sku}}\"}"))
+    );
+    // A step whose change says nothing is saved without one.
+    let empty = h
+        .scenario(json!({ "name": "Empty", "steps": [{ "type": "request", "request": "Order.yaml", "change": { "url": " ", "headers": [] } }] }))
+        .await;
+    let file = std::fs::read_to_string(h.ws_dir.path().join("scenarios").join(format!("{empty}.yaml"))).unwrap();
+    assert!(!file.contains("change"), "{file}");
+}
+
+#[tokio::test]
+async fn a_folder_runs_its_scenarios_one_after_the_other_each_on_its_own() {
+    let h = Harness::new().await;
+    let shop = h.ok("scenario.createFolder", json!({ "parent": "", "name": "Shop" })).await;
+    let inner = h.ok("scenario.createFolder", json!({ "parent": shop, "name": "Inner" })).await;
+    let create =
+        |folder: &Value, scenario: Value| h.ok("scenario.create", json!({ "folder": folder, "scenario": scenario }));
+    std::fs::write(h.ws_dir.path().join("items.csv"), "item\npen\nink\n").unwrap();
+    create(
+        &shop,
+        json!({ "name": "First", "steps": [
+        { "type": "request", "request": "Create.yaml", "outputs": [{ "variable": "cartId", "path": "$.args.id" }] },
+        { "type": "request", "request": "Use.yaml", "checks": [{ "path": "$.args.cart", "value": 7 }] },
+    ] }),
+    )
+    .await;
+    // It fails: the ones after it still run.
+    create(
+        &shop,
+        json!({ "name": "Fails", "steps": [
+        { "type": "request", "request": "Broken.yaml" },
+        { "type": "request", "request": "Create.yaml" },
+    ] }),
+    )
+    .await;
+    // The first one's values are not here: `cartId` is not defined.
+    create(&inner, json!({ "name": "Rows", "dataFile": "items.csv", "steps": [
+        { "type": "request", "request": "Item.yaml", "checks": [{ "path": "$.args.item", "value": "{{item}}" }] },
+        { "type": "if", "when": { "rules": [{ "value": "{{cartId}}", "op": "exists" }] }, "steps": [{ "type": "stop", "what": "fail" }] },
+    ] }))
+    .await;
+    create(&shop, json!({ "name": "Nothing", "steps": [] })).await;
+    h.scenario(json!({ "name": "Outside", "steps": [{ "type": "request", "request": "Broken.yaml" }] })).await;
+
+    let started = h.ok("scenario.runFolder", json!({ "folder": shop })).await;
+    assert_eq!((started["name"].clone(), started["iterations"].clone()), (json!("Shop"), json!(1)));
+    let run_id = started["runId"].as_str().unwrap().to_string();
+    let summary = h.finished(&run_id).await;
+    let results = h.results(&run_id);
+    assert_eq!(
+        lines(&results),
+        [
+            "Rows: Shop/Inner/Rows",
+            "  Time 1: 1 of 2",
+            "    Item",
+            "    If {{cartId}} exists: no",
+            "  Time 2: 2 of 2",
+            "    Item",
+            "    If {{cartId}} exists: no",
+            "First: Shop/First",
+            "  Create",
+            "  Use",
+            "Fails: Shop/Fails",
+            "  !Broken",
+            "!Nothing: Shop/Nothing",
+        ],
+        "{results:#?}"
+    );
+    // Where each result is: the scenario's number, then (a time,) then its own path.
+    let paths: Vec<&str> = results.iter().map(|r| r["step"]["path"].as_str().unwrap()).collect();
+    assert_eq!(paths[..4], ["0", "0/0", "0/0>steps/0", "0/0>steps/1"]);
+    assert_eq!(paths[7..10], ["1", "1>steps/0", "1>steps/1"]);
+    assert_eq!(args(&results[2]), "item=pen&at={{index}}");
+    assert_eq!(args(&results[5]), "item=ink&at={{index}}");
+    assert!(results[12]["error"].as_str().unwrap().contains("no steps to run"));
+    // Numbered through, so each one's details are found.
+    assert_eq!(results.iter().map(|r| r["seq"].as_u64().unwrap()).collect::<Vec<_>>(), (1..=13).collect::<Vec<_>>());
+    let details = h.ok("runner.details", json!({ "runId": run_id, "seq": 9 })).await;
+    assert!(details["url"].as_str().unwrap().ends_with("/echo?id=7&name=Ada"));
+    // One report: the steps of all of them (flow rows aren't counted, a scenario that can't run is).
+    assert_eq!(
+        (summary["name"].clone(), summary["passed"].clone(), summary["requests"].clone(), summary["failed"].clone()),
+        (json!("Shop"), json!(false), json!(6), json!(2))
+    );
+    assert_eq!((summary["iterations"].clone(), summary["testsPassed"].clone()), (json!(1), json!(3)));
+    // Each scenario keeps the values its run left.
+    assert_eq!(h.values("Shop/First").await, ["cartId=7"]);
+    assert_eq!(h.values("Shop/Inner/Rows").await, ["item=ink"]);
+
+    // The whole workspace, a folder that is not there, and one without scenarios.
+    let all = h.ok("scenario.runFolder", json!({})).await;
+    assert_eq!(all["name"], "All scenarios");
+    let summary = h.finished(all["runId"].as_str().unwrap()).await;
+    assert_eq!((summary["requests"].clone(), summary["failed"].clone()), (json!(7), json!(3)));
+    let missing = h.api.call("scenario.runFolder", json!({ "folder": "Nope" })).await.unwrap_err();
+    assert!(missing.message.contains("no folder 'Nope'"), "{}", missing.message);
+    let empty = h.ok("scenario.createFolder", json!({ "parent": "", "name": "Empty" })).await;
+    let none = h.api.call("scenario.runFolder", json!({ "folder": empty })).await.unwrap_err();
+    assert!(none.message.contains("no scenarios to run"), "{}", none.message);
+}

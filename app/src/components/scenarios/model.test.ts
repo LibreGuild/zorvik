@@ -6,6 +6,7 @@ import type { ScenarioNode } from "../../bindings/ScenarioNode";
 import type { Step } from "../../bindings/Step";
 import type { RequestEntry } from "../loadtests/model";
 import {
+  applyChange,
   conditionText,
   countSteps,
   duplicateStep,
@@ -28,6 +29,9 @@ import {
   retarget,
   retargetCalls,
   scenarioFolders,
+  findFolderName,
+  tidyChange,
+  tidyChanges,
   scenarioParent,
   startProblem,
   stepAt,
@@ -232,6 +236,60 @@ describe("the values a step can use", () => {
     } as Request;
     expect(requestVariables(r)).toEqual(["base", "cartId", "token", "user.name"]);
   });
+
+  it("a step's changes are laid over its request", () => {
+    const r = {
+      name: "R",
+      seq: 0,
+      method: "POST",
+      url: "{{base}}/carts?page=1",
+      disabledParams: [{ key: "off", value: "1" }],
+      headers: [
+        { key: "Content-Type", value: "application/json" },
+        { key: "X-Keep", value: "{{keep}}" },
+      ],
+      body: { type: "json", text: '{"id": "{{cartId}}"}' },
+    } as Request;
+    expect(applyChange(r, undefined)).toBe(r);
+    const sent = applyChange(r, {
+      method: " PUT ",
+      url: "{{base}}/carts/{{id}}",
+      headers: [
+        { key: "content-type", value: "text/plain" },
+        { key: "X-Off", value: "{{off}}", enabled: false },
+        { key: " ", value: "no name" },
+      ],
+      body: { type: "text", text: "{{note}}" },
+    });
+    expect([sent.method, sent.url, sent.disabledParams]).toEqual(["PUT", "{{base}}/carts/{{id}}", undefined]);
+    expect(sent.headers).toEqual([
+      { key: "X-Keep", value: "{{keep}}" },
+      { key: "content-type", value: "text/plain" },
+    ]);
+    // What the step asks for: the new body's variables, not the saved body's.
+    expect(requestVariables(sent)).toEqual(["base", "id", "keep", "note"]);
+    // Only another body: the rest is the request's.
+    expect(applyChange(r, { body: { type: "none" } })).toMatchObject({ method: "POST", url: r.url, body: { type: "none" } });
+    // Parts that say nothing go; an open URL field or header list stays while it is being filled in.
+    expect(tidyChange({ method: " ", headers: undefined })).toBeUndefined();
+    expect(tidyChange({ url: "", method: "" })).toEqual({ url: "" });
+    expect(tidyChange({ method: "put ", headers: [] })).toEqual({ method: "put", headers: [] });
+    // Saved: what was opened and left empty goes, at every level; a scenario without any is the same object.
+    const open: Scenario = {
+      name: "S",
+      seq: 0,
+      steps: [
+        { type: "request", request: "a.yaml", change: { url: " ", headers: [] } },
+        { type: "repeat", times: 2, steps: [{ type: "request", request: "a.yaml", change: { url: "", method: "PUT", body: { type: "none" } } }] },
+      ],
+    };
+    expect(tidyChanges(open).steps).toEqual([
+      { type: "request", request: "a.yaml", change: undefined },
+      { type: "repeat", times: 2, steps: [{ type: "request", request: "a.yaml", change: { method: "PUT", body: { type: "none" } } }] },
+    ]);
+    const tidy: Scenario = { name: "S", seq: 0, steps: [{ type: "request", request: "a.yaml", change: { method: "PUT" } }, { type: "request", request: "b.yaml" }] };
+    expect(tidyChanges(tidy)).toBe(tidy);
+  });
 });
 
 describe("picking an output from a response", () => {
@@ -341,6 +399,7 @@ describe("folders of scenarios", () => {
     ]);
     expect(folderNames("Shop-/Auth/Log in", tree)).toEqual(["Shop: EU", "Auth"]);
     expect(folderNames("Smoke", tree)).toEqual([]);
+    expect([findFolderName(tree, "Shop-"), findFolderName(tree, "Shop-/Auth"), findFolderName(tree, "Smoke"), findFolderName(tree, "Gone")]).toEqual(["Shop: EU", "Auth", undefined, undefined]);
     expect(folderNames("Gone/Away", tree)).toEqual(["Gone"]);
     expect([scenarioParent("Shop-/Auth/Log in"), scenarioParent("Smoke")]).toEqual(["Shop-/Auth", ""]);
   });

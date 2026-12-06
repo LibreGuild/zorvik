@@ -7,19 +7,23 @@ import type { ScenarioNode } from "../bindings/ScenarioNode";
 import type { ScenarioValue } from "../bindings/ScenarioValue";
 import type { TreeNode } from "../bindings/TreeNode";
 import { flattenRequests } from "../components/loadtests/model";
-import { flattenScenarios, movedId, newScenario, retarget, retargetCalls, scenarioParent, startProblem } from "../components/scenarios/model";
+import { findFolderName, flattenScenarios, movedId, newScenario, retarget, retargetCalls, scenarioParent, startProblem } from "../components/scenarios/model";
 import { api, errorMessage } from "../lib/rpc";
 import { confirm, prompt } from "./dialogs";
 import { attachRun, onRunFinished, runnableRequests, stopRun, useRunner } from "./runner";
 import {
+  isRunnerTab,
   isScenarioTab,
   onItemsMoved,
   onScenarioDeleted,
   onScenarioFilesChanged,
   onScenarioRenamed,
   onScenarioSaved,
+  openRunner,
   openScenario,
+  type RunnerTab,
   type ScenarioTab,
+  updateRunnerTab,
   updateScenarioTab,
   useTabs,
 } from "./tabs";
@@ -34,9 +38,11 @@ interface ScenariosState {
   saved: ScenarioNode[];
   /** The values the last run of each scenario left, by scenario id. */
   values: Record<string, ScenarioValue[]>;
+  /** The tree was read for the open workspace (before that, a folder that isn't in it may only not be there yet). */
+  loaded: boolean;
 }
 
-export const useScenarios = create<ScenariosState>(() => ({ tree: [], saved: [], values: {} }));
+export const useScenarios = create<ScenariosState>(() => ({ tree: [], saved: [], values: {}, loaded: false }));
 const set = useScenarios.setState;
 
 const currentWorkspace = () => useWorkspace.getState().info?.path ?? "";
@@ -45,13 +51,20 @@ const currentWorkspace = () => useWorkspace.getState().info?.path ?? "";
 
 export async function refreshScenarios() {
   if (!useWorkspace.getState().info) {
-    set({ tree: [], saved: [] });
+    set({ tree: [], saved: [], loaded: false });
     return;
   }
   const ws = currentWorkspace();
   try {
     const tree = await api.scenarios();
-    if (currentWorkspace() === ws) set({ tree, saved: flattenScenarios(tree) });
+    if (currentWorkspace() !== ws) return;
+    set({ tree, saved: flattenScenarios(tree), loaded: true });
+    // The tabs that run a folder are called what the folder is called now.
+    for (const tab of useTabs.getState().tabs) {
+      if (!isRunnerTab(tab) || !tab.scenarios || !tab.folder) continue;
+      const name = findFolderName(tree, tab.folder);
+      if (name && name !== tab.name) updateRunnerTab(tab.id, () => ({ name }));
+    }
   } catch {
     if (currentWorkspace() === ws) set({ tree: [], saved: [] });
   }
@@ -258,6 +271,12 @@ export function scenariosMoved(oldId: string, newId: string, folder: boolean) {
   }
   set((s) => ({ values: Object.fromEntries(Object.entries(s.values).map(([id, v]) => [moved(id) ?? id, v])) }));
   if (folder) {
+    // The runner tabs of the folder and of the folders in it follow.
+    for (const tab of useTabs.getState().tabs) {
+      if (!isRunnerTab(tab) || !tab.scenarios || !tab.folder) continue;
+      const to = tab.folder === oldId ? newId : tab.folder.startsWith(`${oldId}/`) ? newId + tab.folder.slice(oldId.length) : null;
+      if (to) updateRunnerTab(tab.id, () => ({ folder: to }));
+    }
     const key = scenarioFolderKey(oldId);
     useUi.setState((s) => ({
       expanded: Object.fromEntries(
@@ -293,6 +312,12 @@ export async function clearScenarioValues(scenarioId: string, key?: string) {
 onRunFinished((tabId) => {
   const tab = useTabs.getState().tabs.find((t) => t.id === tabId);
   if (isScenarioTab(tab)) void refreshScenarioValues(tab.scenarioId);
+  // A folder's run: each of its scenarios has new values, shown in the tabs that are open.
+  if (isRunnerTab(tab) && tab.scenarios) {
+    for (const open of useTabs.getState().tabs) {
+      if (isScenarioTab(open) && (!tab.folder || open.scenarioId.startsWith(`${tab.folder}/`))) void refreshScenarioValues(open.scenarioId);
+    }
+  }
 });
 
 // ---- running ---------------------------------------------------------------------------
@@ -328,6 +353,54 @@ export async function runScenario(tab: ScenarioTab, part: { to?: string; only?: 
   }
 }
 
+/** The scenarios in a folder ("" = all of them) and in its folders, in sidebar order; null when the folder is gone. */
+export function scenariosIn(tree: ScenarioNode[], folder: string): ScenarioNode[] | null {
+  if (!folder) return flattenScenarios(tree);
+  const node = findScenarioNode(tree, folder);
+  return node?.folder ? flattenScenarios(node.children ?? []) : null;
+}
+
+/** Run the scenarios of a folder's runner tab as saved, one after the other. */
+export async function runScenarioFolder(tab: RunnerTab): Promise<boolean> {
+  const { active, starting, runs } = useRunner.getState();
+  if (starting) return false;
+  if (active) {
+    const other = runs[active]?.name ?? "Another run";
+    toast("info", "A run is in progress", `Stop “${other}” first: one run at a time.`);
+    return false;
+  }
+  const wsPath = currentWorkspace();
+  useRunner.setState({ starting: tab.id });
+  try {
+    const started = await api.runScenarioFolder(tab.folder);
+    // The tab closed or the workspace changed meanwhile: nobody shows this run.
+    if (currentWorkspace() !== wsPath || !useTabs.getState().tabs.some((t) => t.id === tab.id)) {
+      void api.stopRun(started.runId).catch(() => {});
+      return false;
+    }
+    attachRun(tab.id, started);
+    return true;
+  } catch (e) {
+    toast("error", `Could not run “${tab.name}”`, errorMessage(e));
+    return false;
+  } finally {
+    useRunner.setState({ starting: null });
+  }
+}
+
+/** Start or stop a folder's run (Mod+Enter, the Run/Stop button). */
+export async function toggleScenarioFolderRun(tab: RunnerTab) {
+  if (useRunner.getState().active === tab.id) return stopRun(tab.id);
+  return runScenarioFolder(tab);
+}
+
+/** Open the runner of a folder of scenarios ("" = all of them) and start it. */
+export async function runScenarioFolderFromList(folder: string, name: string) {
+  const id = openRunner(folder, name, { scenarios: true });
+  const tab = useTabs.getState().tabs.find((t) => t.id === id);
+  if (isRunnerTab(tab)) await runScenarioFolder(tab);
+}
+
 /** Start or stop (Mod+Enter, the Run/Stop button). */
 export async function toggleScenarioRun(tab: ScenarioTab) {
   if (useRunner.getState().active === tab.id) return stopRun(tab.id);
@@ -352,5 +425,8 @@ onItemsMoved((oldPath, newPath) => {
 
 // The values shown belong to the open workspace's scenarios.
 useWorkspace.subscribe((s, prev) => {
-  if (s.info?.path !== prev.info?.path) resetScenarioValues();
+  if (s.info?.path !== prev.info?.path) {
+    resetScenarioValues();
+    set({ loaded: false });
+  }
 });

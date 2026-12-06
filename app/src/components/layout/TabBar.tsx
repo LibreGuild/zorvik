@@ -108,7 +108,7 @@ const TabItem = memo(function TabItem({ tab: t, active, focusable }: { tab: AnyT
     title = `Load test · loadtests/${t.testId}.yaml`;
   } else if (isRunnerTab(t)) {
     badge = <ListChecks size={12} className="shrink-0 text-accent" />;
-    title = `Run · ${t.folder ? `requests/${t.folder}` : "the whole collection"}`;
+    title = t.scenarios ? `Run · ${t.folder ? `scenarios/${t.folder}` : "every scenario"}` : `Run · ${t.folder ? `requests/${t.folder}` : "the whole collection"}`;
   } else if (isScenarioTab(t)) {
     badge = <Workflow size={12} className="shrink-0 text-accent" />;
     title = `Scenario · scenarios/${t.scenarioId}.yaml`;
