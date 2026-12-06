@@ -37,6 +37,20 @@ Keep scenarios organized in folders, and folders in folders, as in the collectio
 
 A scenario's tab shows the folders it is in before its name. A folder is a folder on disk (`scenarios/Shop/Checkout.yaml`), and the scenario's **id** is its path without `.yaml`: `Shop/Checkout`. [Run scenario](#run-scenario) steps, [`zorvik run --scenario`](../../cli/run/#-s-scenario) and AI agents use that id. When you rename or move a scenario or a folder in Zorvik, the steps that run the scenarios in it follow, and so do the values their last runs left.
 
+### Run all the scenarios of a folder
+
+Right-click a folder → **Run all** runs every scenario in it and in its folders, one after the other, in sidebar order. **Run all** under the **+** at the top of the section runs every scenario of the workspace.
+
+The run has a tab of its own: on the left the scenarios it runs, in order (click one to open it), on the right the results. **Run** (<kbd>Ctrl</kbd>/<kbd>⌘</kbd> <kbd>Enter</kbd>) starts it again.
+
+- **Each scenario runs as it does alone**, as saved: with its own starting values, its data file and its times. Nothing goes from one scenario to the next.
+- **One that fails doesn't stop the others.** Neither does one that can't run (no steps switched on, a file that can't be read): its row says why and counts as failed.
+- **In the results** each scenario is a row with its steps under it. One that runs several times has a row per time (**Time 2** · 2 of 3). The counts at the top are those of all of them.
+- **One report**: **Export** saves all of it as JSON or JUnit XML, and the values each scenario ended with show under its own **Variables**.
+- **Stop** ends the scenario in progress and leaves out the ones after it.
+
+From a terminal: [`zorvik run --scenario-folder`](../../cli/run/#scenario-folder). AI agents: `run_scenario` with `folder`.
+
 ## The scenario tab
 
 The header has **Run** (or **Stop**), also <kbd>Ctrl</kbd>/<kbd>⌘</kbd> <kbd>Enter</kbd>, and **Save** (<kbd>Ctrl</kbd>/<kbd>⌘</kbd> <kbd>S</kbd>). Under the name, a line says how many steps there are, or what keeps the scenario from running (for example *Add a step*, or a step and what it is missing).
@@ -99,6 +113,16 @@ A typical way to work: add a request, **Run to here**, open the step and **Pick 
 ### Request
 
 Sends a saved request, with its scripts and tests. Open the step to see the request it sends (**Open** shows the request in its own tab, **Change** picks another one) and four groups of fields.
+
+**Changes** are what this step sends differently from the saved request. The saved request stays as it is, so several steps can send the same request each in its own way:
+
+| Change | What it does |
+|---|---|
+| **Another body** | Sent instead of the request's body, all of it. It starts as a copy of the saved body; choose any body type (JSON, text, XML, form, multipart, a file). **Remove** goes back to the request's own body. |
+| **Another URL or method** | The whole URL with its query string, the method, or both. An empty URL keeps the request's. |
+| **Headers** | Each one replaces the request's headers of that name (upper or lower case), or is added. The request's other headers are sent as saved. |
+
+Every part takes `{{variables}}` like the request itself: the scenario's values, this step's inputs, the environment. For a value worked out with JavaScript, make it an input (`total` = `= price * quantity`) and write `{{total}}` in the body. The request's auth, scripts and settings are not changed. Another body or method is for HTTP requests (GraphQL and event streams too); a gRPC, WebSocket, Socket.IO or MCP request takes another URL and headers.
 
 **Inputs** are values for this step only. They win over the scenario's values, the environment and every other variable of the same name, and are gone after the step. **Add input** adds a row (name and value). Under the rows, Zorvik offers the `{{variables}}` the request uses that nothing gives a value yet, as **+ name** buttons.
 
@@ -404,6 +428,15 @@ steps:
     request: Cart/Checkout.yaml
     inputs:
       - { key: reference, value: "{{cartId}}-{{$timestamp}}" }
+  - name: Pay again with a gift card
+    type: request
+    request: Cart/Checkout.yaml
+    change:                               # what this step sends differently
+      headers:
+        - { key: Idempotency-Key, value: "{{cartId}}-gift" }
+      body:
+        type: json
+        text: '{"giftCard": "{{giftCard}}", "amount": {{total}}}'
 always:                                   # clean up, whatever happened
   - type: request
     request: Cart/Delete cart.yaml
@@ -415,6 +448,6 @@ always:                                   # clean up, whatever happened
 zorvik run ./my-api --scenario Checkout --env Staging --var shopper=ada --junit report.xml
 ```
 
-`zorvik run --scenario` runs a saved scenario with the same steps and reports, and exits with 1 when a step fails. See [zorvik run](../../cli/run/#-s-scenario).
+`zorvik run --scenario` runs a saved scenario with the same steps and reports, and exits with 1 when a step fails. `--scenario-folder Shop` runs every scenario in a folder. See [zorvik run](../../cli/run/#-s-scenario).
 
-AI agents list, read, save and run scenarios with `list_scenarios`, `read_scenario`, `save_scenario` and `run_scenario`, also up to a step or one step alone. See [Tools](../../agents/tools/#scenarios).
+AI agents list, read, save and run scenarios with `list_scenarios`, `read_scenario`, `save_scenario` and `run_scenario`, also up to a step, one step alone, or every scenario in a folder. Describe the flow to your agent ("log in, create a cart, add two items, check the total") and it saves the requests, chains them in a scenario and runs it while you watch. See [Tools](../../agents/tools/#scenarios).

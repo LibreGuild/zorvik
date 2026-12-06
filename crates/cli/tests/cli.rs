@@ -234,6 +234,42 @@ always:
     let (code, out) = tokio::task::spawn_blocking(move || run(&["run", &p, "-s", "smoke"])).await.unwrap();
     assert_eq!(code, 2, "{out}");
     assert!(out.contains("give the path of one (Shops/EU/Smoke, Shops/US/Smoke)"), "{out}");
+    // A folder of scenarios: each one after the other; one that fails doesn't stop the next.
+    std::fs::write(
+        dir.path().join("scenarios/Shops/EU/Broken.yaml"),
+        "name: Broken\nseq: 0\nsteps:\n  - { type: request, request: Create.yaml, checks: [{ from: status, value: 500 }] }\n",
+    )
+    .unwrap();
+    let p = path.clone();
+    let (code, out) =
+        tokio::task::spawn_blocking(move || run(&["run", &p, "-e", "Local", "--scenario-folder", "Shops"]))
+            .await
+            .unwrap();
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("Smoke  Shops/EU/Smoke")
+            && out.contains("Smoke  Shops/US/Smoke")
+            && out.contains("Broken  Shops/EU/Broken"),
+        "{out}"
+    );
+    assert!(out.contains("Steps     2 passed, 1 failed"), "{out}");
+    let p = path.clone();
+    let (code, out) = tokio::task::spawn_blocking(move || {
+        run(&["run", &p, "-e", "Local", "--scenario-folder", "Shops/US", "--json"])
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 0, "{out}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (report["summary"]["name"].clone(), report["results"][1]["step"]["path"].clone()),
+        (json!("US"), json!("0>steps/0"))
+    );
+    let p = path.clone();
+    let (code, out) =
+        tokio::task::spawn_blocking(move || run(&["run", &p, "--scenario-folder", "Nope"])).await.unwrap();
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("folder 'Nope' not found (there are: Shops, Shops/EU, Shops/US)"), "{out}");
     let (code, out) =
         tokio::task::spawn_blocking(move || run(&["run", &path, "--scenario", "Cart", "--folder", "x"])).await.unwrap();
     assert_eq!(code, 2, "{out}");

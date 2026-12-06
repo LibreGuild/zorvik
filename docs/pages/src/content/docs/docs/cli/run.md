@@ -30,6 +30,7 @@ zorvik run ./my-api --scenario Checkout --env Staging
 | `-e`, `--env` | `<ENV>` | None | Environment to use, by name or id (file name without `.yaml`), ignoring case |
 | `-f`, `--folder` | `<FOLDER>` | The whole workspace | Only run requests under this folder: its path under `requests/`, for example `Users` or `Users/Admin` |
 | `-s`, `--scenario` | `<NAME>` | None | Run a saved [scenario](../../testing/scenarios/) instead of a folder's requests. Not with `--folder`, `--delay` or `--bail`. |
+| `--scenario-folder` | `<FOLDER>` | None | Run every [scenario](../../testing/scenarios/) in a folder of scenarios, one after the other. Not with `--folder`, `--scenario`, `--data`, `--iterations`, `--delay` or `--bail`. |
 | `--var` | `<KEY=VALUE>` | | Set a variable with the highest precedence. Repeatable. |
 | `-d`, `--data` | `<FILE>` | None | Data file: CSV with a header row, or a JSON array of objects. One iteration per row; columns are variables. |
 | `-n`, `--iterations` | `<N>` | One per data row, or 1 | How many times to run the requests: 1 to 100,000 |
@@ -73,6 +74,21 @@ Runs the steps of a saved [scenario](../../testing/scenarios/) instead of the re
 The environment and the workspace's variables are only read: a scenario's values are its own, and nothing is kept after the run.
 
 A name that matches no scenario stops with `error: scenario 'x' not found (there are: Checkout, Sign up)` (exit code 2). So does a scenario whose file can't be read, or one with no steps switched on.
+
+### --scenario-folder
+
+```bash
+zorvik run . --scenario-folder Shop --env Staging --junit report.xml
+zorvik run . --scenario-folder ""       # every scenario of the workspace
+```
+
+Runs every scenario in a folder of scenarios and in its folders, one after the other, in sidebar order: what **Run all** on the folder does in the app. Give the folder's path under `scenarios/` (`Shop`, `Shop/Auth`), or `""` for all of them.
+
+- **Each scenario runs as it does alone**: with its own values, its own data file and its own times. That is why `--data` and `--iterations` can't be given. `--var` values go to every scenario.
+- **One that fails doesn't stop the others**, and neither does one that can't run (no steps switched on, a file that can't be read): it is listed with why, and counts as failed.
+- **One report.** The output lists each scenario with its steps under it, `--json` and `--junit` hold all of them, and the exit code is `1` when a step of any scenario failed. In the JSON report a step's path follows its scenario's number: `0>steps/1`.
+
+A folder that isn't there stops with `error: folder 'x' not found (there are: Shop, Shop/Auth)` (exit code 2), and so does one without scenarios.
 
 The text output lists the steps as they finish, indented as they are nested. Steps that only direct others (if, loops and their rounds) have a `·`, and `→` lines show the values a step saved:
 

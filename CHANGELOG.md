@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-06
+
+### Added
+- **Run all the scenarios of a folder:** right-click a folder in the **Scenarios** section → **Run all** (the **+** at the top has **Run all** for every scenario of the workspace). They run one after the other in sidebar order, in a tab of their own: each scenario is a row with its steps under it. Each runs as it does alone, with its own values, data file and times, and one that fails doesn't stop the others. The run is one report (JSON or JUnit).
+- **A step can send its request changed:** open a request step and, under **Changes**, give it **another body** (it replaces the request's body: JSON, text, XML, form, multipart, file or GraphQL), **another URL or method**, or **headers** that replace the request's of the same name. The saved request stays as it is, so steps can send the same request with completely different bodies. Every part takes `{{variables}}`, and the inputs offered are those of the request as the step sends it. In the file it is the step's `change`.
+- **`zorvik run --scenario-folder <folder>`** runs every scenario in a folder (`""` for all of them), with the same report and exit codes.
+- **AI agents:** `run_scenario` takes a `folder` instead of a `name` to run every scenario in it, and `save_scenario` takes a step's `change` (`body`, `url`, `method`, `headers`). An agent is asked about the hosts a changed URL can reach, like any other.
+
 ## [0.5.1] - 2026-11-20
 
 ### Added
@@ -227,7 +235,8 @@ The first public release.
 - In-app docs, light and dark themes, zoom and font settings.
 - Installers for Windows, macOS (universal) and Linux (deb, rpm, AppImage).
 
-[Unreleased]: https://github.com/LibreGuild/zorvik/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/LibreGuild/zorvik/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/LibreGuild/zorvik/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/LibreGuild/zorvik/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/LibreGuild/zorvik/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/LibreGuild/zorvik/compare/v0.3.1...v0.4.0

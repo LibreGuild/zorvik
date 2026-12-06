@@ -869,8 +869,15 @@ fn describe(name: &str, args: &Value) -> String {
             name => name,
         },
         "save_environment" | "read_load_test" | "save_load_test" | "run_load_test" | "start_server" | "stop_server"
-        | "read_server" | "save_server" | "create_mock" | "get_server_traffic" | "read_scenario" | "save_scenario"
-        | "run_scenario" => s("name"),
+        | "read_server" | "save_server" | "create_mock" | "get_server_traffic" | "read_scenario" | "save_scenario" => {
+            s("name")
+        }
+        "run_scenario" => match (s("name"), args.get("folder").and_then(Value::as_str)) {
+            (name, _) if !name.is_empty() => name,
+            (_, Some("")) => "every scenario".into(),
+            (_, Some(folder)) => format!("{folder}/"),
+            (name, None) => name,
+        },
         "set_active_environment" => {
             args.get("name").and_then(Value::as_str).map_or_else(|| "none".into(), str::to_string)
         }

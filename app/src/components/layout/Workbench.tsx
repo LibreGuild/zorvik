@@ -5,6 +5,7 @@ import { isLive, isLoadTestTab, isRunnerTab, isScenarioTab, isServerTab, isToolT
 import { VariablesView } from "../environments/VariablesView";
 import { LoadTestView } from "../loadtests/LoadTestView";
 import { RunnerView } from "../runner/RunnerView";
+import { ScenarioFolderView } from "../scenarios/ScenarioFolderView";
 import { ScenarioView } from "../scenarios/ScenarioView";
 import { openModal, useUi } from "../../store/ui";
 import { RequestEditor } from "../request/RequestEditor";
@@ -23,7 +24,7 @@ export function Workbench() {
   if (isServerTab(tab)) return <ServerView key={tab.id} tab={tab} />;
   if (isToolTab(tab)) return <ToolView key={tab.id} tab={tab} />;
   if (isLoadTestTab(tab)) return <LoadTestView key={tab.id} tab={tab} />;
-  if (isRunnerTab(tab)) return <RunnerView key={tab.id} tab={tab} />;
+  if (isRunnerTab(tab)) return tab.scenarios ? <ScenarioFolderView key={tab.id} tab={tab} /> : <RunnerView key={tab.id} tab={tab} />;
   if (isScenarioTab(tab)) return <ScenarioView key={tab.id} tab={tab} />;
   if (isVariablesTab(tab)) return <VariablesView key={tab.id} tab={tab} />;
   return <RequestWorkbench key={tab.id} tab={tab} />;

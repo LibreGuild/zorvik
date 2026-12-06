@@ -25,8 +25,8 @@ use zorvik_engine::HttpResponse;
 use zorvik_script::{ConsoleEntry, ConsoleLevel, Event, Info, Limits, ScriptOutput, ScriptRequest, TestResult};
 use zorvik_workspace::formats::scenario::{JsonPick, compare, list_items, short, value_text, variable_name};
 use zorvik_workspace::formats::{
-    Condition, Rule, Scenario, Step, StepAction, StepAsk, StepCall, StepCheck, StepForEach, StepIf, StepKind,
-    StepParallel, StepRepeat, StepRequest, StepScript, StepSet, StepStop, StepWait, StopWhat, ValueFrom,
+    Condition, Rule, Scenario, ScenarioNode, Step, StepAction, StepAsk, StepCall, StepCheck, StepForEach, StepIf,
+    StepKind, StepParallel, StepRepeat, StepRequest, StepScript, StepSet, StepStop, StepWait, StopWhat, ValueFrom,
 };
 use zorvik_workspace::{ScenarioItem, Workspace};
 
@@ -153,6 +153,27 @@ pub fn collect(
     (requests, scenarios)
 }
 
+/// The requests a scenario's steps send changed (`change`), as they are sent, with their
+/// paths: the scenario's own steps and those of the scenarios it runs.
+pub fn changed_requests(
+    scenario: &Scenario,
+    requests: &HashMap<String, RunItem>,
+    scenarios: &HashMap<String, Result<Scenario, String>>,
+) -> Vec<(String, zorvik_workspace::formats::Request)> {
+    let mut out = Vec::new();
+    for scenario in std::iter::once(scenario).chain(scenarios.values().filter_map(|s| s.as_ref().ok())) {
+        scenario.walk(&mut |_, step| {
+            if let StepAction::Request(r) = &step.action
+                && let Some(change) = r.change.as_ref().filter(|change| !change.is_empty())
+                && let Some(Ok(saved)) = requests.get(&r.request).map(|item| &item.request)
+            {
+                out.push((r.request.clone(), change.apply(saved)));
+            }
+        });
+    }
+    out
+}
+
 /// A run's report and the values it left.
 pub struct ScenarioRun {
     pub report: RunReport,
@@ -272,6 +293,136 @@ fn report(
     result.details = None;
     count(summary, &result);
     keep(results, &mut summary.omitted, result, MAX_KEPT_RESULTS);
+}
+
+/// A scenario of a folder's run: its plan, or why it can't run.
+pub struct FolderItem {
+    /// Its id (`Shop/Checkout`).
+    pub id: String,
+    pub name: String,
+    pub plan: Result<ScenarioPlan, String>,
+}
+
+/// A folder's run: one report, and the values each scenario left.
+pub struct FolderRun {
+    pub report: RunReport,
+    pub kept: Vec<(String, Kept)>,
+}
+
+/// The scenarios in the folder `folder` ("" = all of them) and in its folders, in sidebar
+/// order, with the folder's name; `None` when there is no such folder.
+pub fn folder_scenarios<'a>(tree: &'a [ScenarioNode], folder: &str) -> Option<(String, Vec<&'a ScenarioNode>)> {
+    fn find<'a>(nodes: &'a [ScenarioNode], folder: &str) -> Option<&'a ScenarioNode> {
+        nodes.iter().filter(|n| n.folder).find_map(|n| match n.id == folder {
+            true => Some(n),
+            false if in_folder(folder, &n.id) => find(&n.children, folder),
+            false => None,
+        })
+    }
+    fn flatten<'a>(nodes: &'a [ScenarioNode], out: &mut Vec<&'a ScenarioNode>) {
+        for node in nodes {
+            match node.folder {
+                true => flatten(&node.children, out),
+                false => out.push(node),
+            }
+        }
+    }
+    let folder = folder.trim_matches('/');
+    let (name, nodes) = match folder.is_empty() {
+        true => ("All scenarios".to_string(), tree),
+        false => {
+            let node = find(tree, folder)?;
+            (node.name.clone(), node.children.as_slice())
+        }
+    };
+    let mut out = Vec::new();
+    flatten(nodes, &mut out);
+    Some((name, out))
+}
+
+/// Run the scenarios of a folder one after the other, each as it runs alone: its own
+/// values, its data file and its times. One that fails doesn't stop the others. In the
+/// results a scenario is a row with its steps under it (and a row per time, when it runs
+/// several times); step paths follow `<number>>`.
+pub async fn run_folder(
+    cx: &SendContext<'_>,
+    name: &str,
+    items: &[FolderItem],
+    base: &ScriptVars,
+    cancel: &CancellationToken,
+    mut on_result: impl FnMut(&RunResult) + Send,
+) -> FolderRun {
+    let started = Instant::now();
+    let started_at = crate::now_ms() as f64;
+    let mut summary = RunSummary { per_iteration: vec![IterationSummary::default()], ..Default::default() };
+    let mut results: Vec<RunResult> = Vec::new();
+    let mut kept = Vec::new();
+    let mut seq = 0;
+    let (mut stopped, mut errors) = (false, Vec::new());
+    for (i, item) in items.iter().enumerate() {
+        if cancel.is_cancelled() {
+            stopped = true;
+            break;
+        }
+        let row = |kind: StepKind, path: String, depth: u32, name: String, note: Option<String>| RunResult {
+            name,
+            passed: true,
+            step: Some(Box::new(StepInfo { path, kind, depth, note, saved: Vec::new() })),
+            ..Default::default()
+        };
+        let mut head = row(StepKind::Scenario, i.to_string(), 0, item.name.clone(), Some(item.id.clone()));
+        let plan = match &item.plan {
+            Ok(plan) => plan,
+            Err(e) => {
+                head.error = Some(e.clone());
+                head.passed = false;
+                report(head, &mut seq, &mut summary, &mut results, &mut on_result);
+                continue;
+            }
+        };
+        report(head, &mut seq, &mut summary, &mut results, &mut on_result);
+        let times = plan.iterations;
+        let mut round = None;
+        let ran = Box::pin(run(cx, plan, base, cancel, |result| {
+            let mut result = result.clone();
+            // Each time it runs is a row of its own, its steps under it.
+            if times > 1 && round != Some(result.iteration) {
+                round = Some(result.iteration);
+                let (n, path) = (result.iteration + 1, format!("{i}/{}", result.iteration));
+                let note = Some(format!("{n} of {times}"));
+                let row = row(StepKind::Round, path, 1, format!("Time {n}"), note);
+                report(row, &mut seq, &mut summary, &mut results, &mut on_result);
+            }
+            let deeper = if times > 1 { 2 } else { 1 };
+            let step = result.step.get_or_insert_with(Default::default);
+            step.depth += deeper;
+            step.path = match times > 1 {
+                true => format!("{i}/{}>{}", result.iteration, step.path),
+                false => format!("{i}>{}", step.path),
+            };
+            result.iteration = 0;
+            report(result, &mut seq, &mut summary, &mut results, &mut on_result);
+        }))
+        .await;
+        kept.push((item.id.clone(), ran.kept));
+        if let Some(error) = ran.report.summary.error {
+            errors.push(format!("{}: {error}", item.name));
+        }
+        if ran.report.summary.stopped || cancel.is_cancelled() {
+            stopped = i + 1 < items.len() || ran.report.summary.stopped;
+            break;
+        }
+    }
+    summary.name = name.to_string();
+    summary.environment = base.environment.as_ref().map(|(_, name)| name.clone());
+    summary.started_at = started_at;
+    summary.duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+    summary.per_iteration[0].duration_ms = summary.duration_ms;
+    summary.iterations = 1;
+    summary.stopped = stopped;
+    summary.error = (!errors.is_empty()).then(|| errors.join("\n"));
+    summary.passed = summary.failed == 0 && summary.error.is_none();
+    FolderRun { report: RunReport { summary, results }, kept }
 }
 
 /// Where a list of steps goes next.
@@ -750,6 +901,16 @@ impl Walker<'_> {
                 scope.emit(result);
                 return if passed { Flow::Go } else { Flow::Failed };
             }
+        };
+        // What this step sends differently is laid over the saved request (which stays as it is).
+        let changed = r.change.as_ref().filter(|change| !change.is_empty()).map(|change| RunItem {
+            path: item.path.clone(),
+            name: item.name.clone(),
+            request: Ok(change.apply(request)),
+        });
+        let (item, request) = match &changed {
+            Some(RunItem { request: Ok(request), .. }) => (changed.as_ref().unwrap_or(item), request),
+            _ => (item, request),
         };
         let tries = 1 + r.retry.map_or(0, |retry| retry.times.min(MAX_TRIES - 1));
         let outputs: Vec<&str> = r.outputs.iter().map(|o| o.variable.trim()).filter(|key| !key.is_empty()).collect();
@@ -1664,6 +1825,23 @@ pub(crate) struct StartParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct FolderParams {
+    /// The folder's id ("" or missing: every scenario of the workspace).
+    #[serde(default)]
+    pub folder: String,
+    /// Values for this run: they win over the scenarios' own and every other variable.
+    #[serde(default)]
+    pub variables: BTreeMap<String, String>,
+}
+
+/// What a run in the background runs.
+enum Job {
+    One { id: String, plan: Box<ScenarioPlan> },
+    Folder { name: String, items: Vec<FolderItem> },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct IdParam {
     id: String,
 }
@@ -1764,6 +1942,8 @@ impl Api {
                 ok(new_id)
             }
             "scenario.run" => ok(self.scenario_start(params(p)?).await?),
+            // Every scenario of a folder ("" = all of them), one after the other.
+            "scenario.runFolder" => ok(Box::pin(self.scenario_folder_start(params(p)?)).await?),
             // The value an "ask" step waits for (`null`: none, the step fails).
             "scenario.answer" => {
                 #[derive(Deserialize)]
@@ -1989,42 +2169,106 @@ impl Api {
         }
         let mut vars = self.script_vars(&ws);
         vars.values.overrides = p.variables;
+        let (name, iterations) = (plan.scenario.name.clone(), plan.iterations);
+        let job = move |ask| {
+            plan.ask = ask;
+            Job::One { id: p.id, plan: Box::new(plan) }
+        };
+        self.start_job(ws, settings, vars, name, iterations, job)
+    }
+
+    /// The plans of a folder's scenarios, in sidebar order, with the folder's name.
+    pub(crate) async fn folder_items(&self, ws: &Workspace, folder: &str) -> ApiResult<(String, Vec<FolderItem>)> {
+        let tree = ws.scenario_tree()?;
+        let Some((name, nodes)) = folder_scenarios(&tree, folder) else {
+            return Err(ApiError::invalid(format!("There is no folder '{folder}' of scenarios")));
+        };
+        if nodes.is_empty() {
+            return Err(ApiError::invalid(format!("'{name}' has no scenarios to run")));
+        }
+        if nodes.len() > MAX_SCENARIOS {
+            return Err(ApiError::invalid(format!(
+                "'{name}' has {} scenarios: a run takes {MAX_SCENARIOS} at most",
+                nodes.len()
+            )));
+        }
+        let mut items = Vec::new();
+        for node in nodes {
+            let plan = match (&node.error, ws.read_scenario(&node.id)) {
+                (Some(error), _) => Err(format!("The scenario can't be read: {error}")),
+                (None, Err(e)) => Err(format!("The scenario can't be read: {}", e.message)),
+                (None, Ok(scenario)) => {
+                    Box::pin(self.scenario_plan(ws, scenario, RunMode::All)).await.map_err(|e| e.message)
+                }
+            };
+            items.push(FolderItem { id: node.id.clone(), name: node.name.clone(), plan });
+        }
+        Ok((name, items))
+    }
+
+    pub(crate) async fn scenario_folder_start(&self, p: FolderParams) -> ApiResult<RunStarted> {
+        let ws = self.ws()?;
+        let settings = self.settings();
+        for key in p.variables.keys() {
+            variable_name(key).map_err(ApiError::invalid)?;
+        }
+        let (name, mut items) = self.folder_items(&ws, &p.folder).await?;
+        let mut vars = self.script_vars(&ws);
+        vars.values.overrides = p.variables;
+        let run_name = name.clone();
+        let job = move |ask: Option<Ask>| {
+            for plan in items.iter_mut().filter_map(|item| item.plan.as_mut().ok()) {
+                plan.ask = ask.clone();
+            }
+            Job::Folder { name, items }
+        };
+        self.start_job(ws, settings, vars, run_name, 1, job)
+    }
+
+    /// Take the run slot and run `job` in the background.
+    fn start_job(
+        &self,
+        ws: Workspace,
+        settings: zorvik_workspace::settings::Settings,
+        vars: ScriptVars,
+        name: String,
+        iterations: u32,
+        job: impl FnOnce(Option<Ask>) -> Job,
+    ) -> ApiResult<RunStarted> {
         let cancel = CancellationToken::new();
         let run_id = uuid::Uuid::new_v4().to_string();
         let agent = crate::agents::in_agent_call();
         // Someone watches a run started in the app: they can be asked. An agent's run gets
         // its values up front.
-        if !agent {
+        let ask = (!agent).then(|| {
             let (api, id) = (self.clone(), run_id.clone());
-            plan.ask = Some(Arc::new(move |question: Question| {
+            Arc::new(move |question: Question| {
                 let (answer, asked) = oneshot::channel();
                 *lock(&api.inner.scenarios.asking) = Some((id.clone(), answer));
                 let Question { variable, message, secret } = question;
                 let event = RunEvent::Ask { variable, message, secret };
                 api.inner.sink.emit(StreamEvent::Runner { run_id: id.clone(), event, agent: false });
                 asked
-            }));
-        }
+            }) as Ask
+        });
+        let job = job(ask);
         self.claim_run_slot(&run_id, &cancel)?;
         let started = RunStarted {
             run_id: run_id.clone(),
-            name: plan.scenario.name.clone(),
+            name,
             total: 0,
-            iterations: plan.iterations,
+            iterations,
             environment: vars.environment.as_ref().map(|(_, name)| name.clone()),
         };
         self.inner.sink.emit(StreamEvent::Runner {
             run_id: run_id.clone(),
-            event: RunEvent::Started { name: started.name.clone(), total: 0, iterations: plan.iterations },
+            event: RunEvent::Started { name: started.name.clone(), total: 0, iterations },
             agent,
         });
         let api = self.clone();
         // The run outlives the agent's call: it takes the call's host limits along.
         let agent = agent.then(|| AgentRun { guard: crate::agents::scope_guard() });
-        let id = p.id;
-        tokio::spawn(
-            async move { api.scenario_in_background(run_id, id, ws, settings, plan, vars, cancel, agent).await },
-        );
+        tokio::spawn(async move { api.scenario_in_background(run_id, ws, settings, job, vars, cancel, agent).await });
         Ok(started)
     }
 
@@ -2032,10 +2276,9 @@ impl Api {
     async fn scenario_in_background(
         &self,
         run_id: String,
-        id: String,
         ws: Workspace,
         settings: zorvik_workspace::settings::Settings,
-        plan: ScenarioPlan,
+        job: Job,
         vars: ScriptVars,
         cancel: CancellationToken,
         agent: Option<AgentRun>,
@@ -2066,25 +2309,34 @@ impl Api {
             )),
         };
         let sink = self.inner.sink.clone();
-        // Nothing a scenario's scripts set is kept outside of it: its values stay its own.
-        let ran = Box::pin(run(&cx, &plan, &vars, &cancel, |result| {
+        let on_result = |result: &RunResult| {
             let mut result = result.clone();
             if let Some(details) = result.details.take() {
                 self.keep_run_details(&run_id, result.seq, details);
             }
             let event = RunEvent::Result { result: Box::new(result) };
             sink.emit(StreamEvent::Runner { run_id: run_id.clone(), event, agent: by_agent });
-        }))
-        .await;
+        };
+        // Nothing a scenario's scripts set is kept outside of it: its values stay its own.
+        let (report, kept) = match &job {
+            Job::One { id, plan } => {
+                let ran = Box::pin(run(&cx, plan, &vars, &cancel, on_result)).await;
+                (ran.report, vec![(id.clone(), ran.kept)])
+            }
+            Job::Folder { name, items } => {
+                let ran = Box::pin(run_folder(&cx, name, items, &vars, &cancel, on_result)).await;
+                (ran.report, ran.kept)
+            }
+        };
         if let Some(jar) = &jar {
             self.save_jar(&ws, jar);
         }
         lock(&self.inner.scenarios.asking).take_if(|(asking, _)| *asking == run_id);
-        // Still the same workspace: its scenario keeps what the run left.
+        // Still the same workspace: its scenarios keep what the run left.
         if self.try_ws().is_some_and(|open| open.root() == ws.root()) {
-            lock(&self.inner.scenarios.kept).insert(id, ran.kept);
+            lock(&self.inner.scenarios.kept).extend(kept);
         }
-        self.finish_run(&run_id, ran.report, by_agent);
+        self.finish_run(&run_id, report, by_agent);
     }
 }
 

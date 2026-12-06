@@ -4,6 +4,7 @@
 import type { CompareOp } from "../../bindings/CompareOp";
 import type { Condition } from "../../bindings/Condition";
 import type { Request } from "../../bindings/Request";
+import type { RequestChange } from "../../bindings/RequestChange";
 import type { RunResult } from "../../bindings/RunResult";
 import type { Scenario } from "../../bindings/Scenario";
 import type { ScenarioNode } from "../../bindings/ScenarioNode";
@@ -355,6 +356,16 @@ export function flattenScenarios(nodes: ScenarioNode[]): ScenarioNode[] {
   return nodes.flatMap((n) => (n.folder ? flattenScenarios(n.children ?? []) : [n]));
 }
 
+/** The name of the folder with this id, when it is in the tree. */
+export function findFolderName(nodes: ScenarioNode[], id: string): string | undefined {
+  for (const n of nodes) {
+    if (!n.folder) continue;
+    if (n.id === id) return n.name;
+    if (id.startsWith(`${n.id}/`)) return findFolderName(n.children ?? [], id);
+  }
+  return undefined;
+}
+
 /** The folders of the tree, outer ones first, each with how deep it is. */
 export function scenarioFolders(nodes: ScenarioNode[], depth = 0): { id: string; name: string; depth: number }[] {
   return nodes.filter((n) => n.folder).flatMap((n) => [{ id: n.id, name: n.name, depth }, ...scenarioFolders(n.children ?? [], depth + 1)]);
@@ -485,6 +496,47 @@ export function valuesAt(scenario: Scenario, path: string | null, requests?: Map
     if (step.enabled !== false) for (const name of savedBy(step)) add(name, title);
   });
   return [...out.values()];
+}
+
+/** What a step's `change` leaves of it: nothing when no part says anything. */
+export function tidyChange(change: RequestChange): RequestChange | undefined {
+  const out: RequestChange = {
+    ...(change.method?.trim() ? { method: change.method.trim() } : {}),
+    ...(change.url !== undefined ? { url: change.url } : {}),
+    ...(change.headers ? { headers: change.headers } : {}),
+    ...(change.body ? { body: change.body } : {}),
+  };
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** The scenario as it is written: without the parts of steps' changes that say nothing (an empty URL, no headers). */
+export function tidyChanges(scenario: Scenario): Scenario {
+  let changed = false;
+  const next = mapLists(scenario, (list) =>
+    list.map((s) => {
+      if (s.type !== "request" || !s.change) return s;
+      const { method, url, headers, body } = s.change;
+      const change = tidyChange({ method, url: url?.trim() ? url : undefined, headers: headers?.length ? headers : undefined, body });
+      if (JSON.stringify(change) === JSON.stringify(s.change)) return s;
+      changed = true;
+      return { ...s, change };
+    }),
+  );
+  return changed ? next : scenario;
+}
+
+/** A saved request as a step sends it: the step's changes laid over it (as the app does when it runs). */
+export function applyChange(request: Request, change: RequestChange | undefined): Request {
+  if (!change) return request;
+  const set = (change.headers ?? []).filter((h) => h.enabled !== false && h.key.trim());
+  const names = new Set(set.map((h) => h.key.trim().toLowerCase()));
+  return {
+    ...request,
+    ...(change.method?.trim() ? { method: change.method.trim() } : {}),
+    ...(change.url?.trim() ? { url: change.url.trim(), disabledParams: undefined, paramDescriptions: undefined } : {}),
+    headers: [...(request.headers ?? []).filter((h) => !names.has(h.key.trim().toLowerCase())), ...set],
+    ...(change.body ? { body: change.body } : {}),
+  };
 }
 
 /** The `{{variables}}` a saved request uses (not the dynamic `{{$…}}` ones), each once. */

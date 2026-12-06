@@ -37,7 +37,7 @@ import { showEnvironments } from "./store/environments";
 import { useDialogs } from "./store/dialogs";
 import { refreshLoadTests, resetLoadTestResults, restoreActiveRun, toggleLoadRun } from "./store/loadtests";
 import { toggleRun } from "./store/runner";
-import { refreshScenarios, toggleScenarioRun } from "./store/scenarios";
+import { refreshScenarios, toggleScenarioFolderRun, toggleScenarioRun } from "./store/scenarios";
 import { autoStartServers, refreshRunning, refreshServers, runServerTab } from "./store/servers";
 import { loadSettings, useSettings, zoom } from "./store/settings";
 import {
@@ -130,7 +130,7 @@ export function useShortcuts(enabled: boolean) {
             void toggleLoadRun(active.testId, active.draft);
           } else if (isRunnerTab(active)) {
             // A held key repeats: it must not stop the run it just started.
-            if (!e.repeat) void toggleRun(active);
+            if (!e.repeat) void (active.scenarios ? toggleScenarioFolderRun(active) : toggleRun(active));
           } else if (isScenarioTab(active)) {
             if (!e.repeat) void toggleScenarioRun(active);
           } else void send(activeId);

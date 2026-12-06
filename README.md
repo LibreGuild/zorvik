@@ -103,7 +103,7 @@ Then ask things like *"map the API routes in this repo to a Zorvik collection"* 
 - **Scripts:** pre-request and post-response JavaScript with a Postman-compatible `pm` API, so imported collections run as they are: `pm.sendRequest`, cookies, timers, the visualizer, and Postman's libraries built in (lodash, crypto-js, moment, ajv, chai and more), all offline.
 - **Tests:** `pm.test`, `pm.expect` and JSON Schema checks, with results next to the response.
 - **Collection runner:** run a folder in order, repeat it, drive it with CSV or JSON data, stop on the first failure, export JSON or JUnit reports.
-- **Scenarios:** saved requests as steps that pass values to each other: outputs picked from a response, inputs, checks, if and loops, steps at the same time, a shared login as a scenario of its own. A scenario's values stay its own; it runs in the app, in CI and from AI agents.
+- **Scenarios:** saved requests as steps that pass values to each other: outputs picked from a response, inputs, checks, if and loops, steps at the same time, a shared login as a scenario of its own. A step can send its request with another body, URL or headers, and a folder of scenarios runs as one suite. A scenario's values stay its own; it runs in the app, in CI and from AI agents.
 - **Polling and streams in runs:** send a request again until a condition holds (wait for a job to finish), and test Server-Sent Events streams (`pm.response.events`).
 - **Contract checks:** requests imported from an OpenAPI document are checked against it on every send and run: an undocumented status or a field of the wrong type fails a test.
 - **CI:** `zorvik run` runs the same collections in any pipeline.

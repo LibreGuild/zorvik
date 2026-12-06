@@ -265,6 +265,7 @@ export const TOPICS: DocTopic[] = [
     features: [
       "Steps send saved requests; the same request can be a step as often as you like, each time with its own inputs",
       "Outputs save a value of the response by JSON path, header, cookie, regex, status or body; pick one from the last response with a click",
+      "Changes let a step send its request with another body, URL, method or headers; the saved request stays as it is",
       "Inputs give a step its own values, joined from earlier ones (`{{userId}}-{{cartId}}`) or worked out with JavaScript (`= Number(total) + 1`)",
       "Checks on status, headers, body and JSON values: each is a test in the results",
       "If / else if / else, For each over a list, Repeat (a number of times or until a condition holds), and steps that run at the same time",
@@ -273,7 +274,8 @@ export const TOPICS: DocTopic[] = [
       "A scenario's values are its own: the environment and collection variables are read, never changed. See and clear what the last run left under Variables",
       "A data file runs it once per row; steps under Always at the end clean up whatever happened",
       "Folders, and folders in folders, to keep scenarios organized: drag scenarios in and out, or use Move to…",
-      "Docs for each scenario; the same file runs with `zorvik run --scenario` and from AI agents",
+      "Run all on a folder runs every scenario in it, one after the other, as one report",
+      "Docs for each scenario; the same file runs with `zorvik run --scenario` (a folder with `--scenario-folder`) and from AI agents",
     ],
     tryIt: [
       "Right-click a folder → New scenario…, then press [mod+Enter].",

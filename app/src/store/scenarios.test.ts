@@ -31,6 +31,7 @@ vi.mock("../lib/rpc", async (importOriginal) => {
       deleteScenarioFolder: fn(),
       moveScenario: fn(),
       runScenario: fn(),
+      runScenarioFolder: fn(),
       answerScenario: fn(),
       scenarioValues: fn(),
       clearScenarioValues: fn(),
@@ -43,9 +44,10 @@ const { api } = await import("../lib/rpc");
 const { useWorkspace } = await import("./workspace");
 const { useToasts } = await import("./toasts");
 const { useDialogs } = await import("./dialogs");
-const { useTabs, resetTabs, openScenario, isDirty, onItemMoved, sameScenario, saveTab, updateScenarioDraft, closeTab } = await import("./tabs");
+const { useTabs, resetTabs, openRunner, openScenario, isDirty, onItemMoved, sameScenario, saveTab, updateScenarioDraft, closeTab } = await import("./tabs");
 type ScenarioTab = import("./tabs").ScenarioTab;
-const { flushRunnerEvents, useRunner } = await import("./runner");
+type RunnerTab = import("./tabs").RunnerTab;
+const { flushRunnerEvents, groupResults, useRunner } = await import("./runner");
 const {
   clearScenarioValues,
   deleteScenarioFolder,
@@ -54,8 +56,12 @@ const {
   refreshScenarios,
   renameScenarioFolder,
   runScenario,
+  runScenarioFolderFromList,
   scenarioFolderKey,
   scenarioFromFolder,
+  scenariosIn,
+  scenariosMoved,
+  toggleScenarioFolderRun,
   toggleScenarioRun,
   useScenarios,
 } = await import("./scenarios");
@@ -130,7 +136,7 @@ beforeEach(() => {
   localStorage.clear();
   useWorkspace.setState({ info: { path: WS, tree, environments: [], activeEnvironment: null, meta: { name: "Shop" } } as unknown as WorkspaceInfo });
   useRunner.setState({ settings: {}, data: {}, runs: {}, filter: {}, active: null, starting: null });
-  useScenarios.setState({ tree: [], saved: [], values: {} });
+  useScenarios.setState({ tree: [], saved: [], values: {}, loaded: false });
   useToasts.setState({ toasts: [] });
   useDialogs.setState({ current: null });
   vi.clearAllMocks();
@@ -218,6 +224,77 @@ describe("scenario folders", () => {
     if (dialog.kind === "confirm" && typeof value === "boolean") dialog.resolve(value);
     return dialog;
   };
+
+  it("run all of a folder's scenarios in a tab of their own, which follows the folder", async () => {
+    mocked.scenarios.mockResolvedValue(shop());
+    await refreshScenarios();
+    const tree = useScenarios.getState().tree;
+    expect(scenariosIn(tree, "Shop")!.map((n) => n.id)).toEqual(["Shop/Auth/Log in", "Shop/Checkout"]);
+    expect(scenariosIn(tree, "")!.map((n) => n.id)).toEqual(["Smoke", "Shop/Auth/Log in", "Shop/Checkout", "Last"]);
+    expect([scenariosIn(tree, "Gone"), scenariosIn(tree, "Smoke")]).toEqual([null, null]);
+
+    mocked.runScenarioFolder.mockResolvedValueOnce({ runId: "f1", name: "Shop", total: 0, iterations: 1, environment: null });
+    await runScenarioFolderFromList("Shop", "Shop");
+    expect(mocked.runScenarioFolder).toHaveBeenCalledWith("Shop");
+    const runner = useTabs.getState().tabs.find((t) => t.type === "runner")!;
+    expect(runner).toMatchObject({ folder: "Shop", name: "Shop", scenarios: true });
+    expect(useRunner.getState().active).toBe(runner.id);
+    // A collection folder of the same path has its own tab.
+    expect(openRunner("Shop", "Shop")).not.toBe(runner.id);
+    expect(openRunner("Shop", "Shop", { scenarios: true })).toBe(runner.id);
+
+    emit({ type: "runner", runId: "f1", event: { type: "result", result: result("Log in", { path: "0", kind: "scenario", depth: 0, note: "Shop/Auth/Log in" }) } });
+    emit({ type: "runner", runId: "f1", event: { type: "result", result: result("Create", { path: "0>steps/0", kind: "request", depth: 1 }, { status: 200 }) } });
+    emit({ type: "runner", runId: "f1", event: { type: "result", result: result("Checkout", { path: "1", kind: "scenario", depth: 0 }, { passed: false, error: "'Checkout' has no steps to run" }) } });
+    flushRunnerEvents();
+    // The scenario's own row is not a step; one that could not run counts as failed.
+    expect(useRunner.getState().runs[runner.id].counts).toMatchObject({ requests: 2, failed: 1 });
+    // "Failed" keeps the scenario a failed step belongs to (and the time it ran), not the others.
+    const rows = [
+      result("A", { path: "0", kind: "scenario", depth: 0 }),
+      result("Create", { path: "0>steps/0", kind: "request", depth: 1 }),
+      result("B", { path: "1", kind: "scenario", depth: 0 }),
+      result("Time 1", { path: "1/0", kind: "round", depth: 1 }),
+      result("Create", { path: "1/0>steps/0", kind: "request", depth: 2 }),
+      result("Time 2", { path: "1/1", kind: "round", depth: 1 }),
+      result("Create", { path: "1/1>steps/0", kind: "request", depth: 2 }, { passed: false }),
+      result("Get", { path: "1/1>steps/1", kind: "request", depth: 2 }, { passed: false }),
+      result("C", { path: "2", kind: "scenario", depth: 0 }, { passed: false, error: "no steps" }),
+    ];
+    expect(groupResults(rows, "failed")[0].results.map((r) => r.step!.path)).toEqual(["1", "1/1", "1/1>steps/0", "1/1>steps/1", "2"]);
+    expect(groupResults(rows, "failed")[0].failed).toBe(3);
+    // An open scenario of the folder shows the values this run left.
+    mocked.readScenario.mockResolvedValueOnce(scenario({ name: "Checkout" }));
+    await openScenario("Shop/Checkout");
+    mocked.scenarioValues.mockClear();
+    mocked.scenarioValues.mockResolvedValue([{ key: "cartId", value: "7", kind: "text", secret: false }]);
+    emit({ type: "runner", runId: "f1", event: { type: "finished", summary: summary({ name: "Shop", passed: false, requests: 2, failed: 1 }) } });
+    expect(useToasts.getState().toasts.at(-1)).toMatchObject({ tone: "error", title: "“Shop” failed", detail: "2 steps, 1 failed" });
+    await vi.waitFor(() => expect(useScenarios.getState().values["Shop/Checkout"]).toEqual([{ key: "cartId", value: "7", kind: "text", secret: false }]));
+    expect(mocked.scenarioValues).toHaveBeenCalledWith("Shop/Checkout");
+    mocked.scenarioValues.mockReset();
+    mocked.scenarioValues.mockResolvedValue(null);
+
+    // Start and stop with Mod+Enter; a start that fails says why.
+    mocked.runScenarioFolder.mockRejectedValueOnce(new Error("'Shop' has no scenarios to run"));
+    const tab = () => useTabs.getState().tabs.find((t) => t.id === runner.id) as RunnerTab;
+    expect(await toggleScenarioFolderRun(tab())).toBe(false);
+    expect(useToasts.getState().toasts.at(-1)).toMatchObject({ tone: "error", title: "Could not run “Shop”" });
+    mocked.runScenarioFolder.mockResolvedValueOnce({ runId: "f2", name: "Shop", total: 0, iterations: 1, environment: null });
+    expect(await toggleScenarioFolderRun(tab())).toBe(true);
+    await toggleScenarioFolderRun(tab());
+    expect(mocked.stopRun).toHaveBeenCalledWith("f2");
+
+    // Renamed (or moved): the tab runs the folder where it is now.
+    scenariosMoved("Shop", "Store", true);
+    expect(tab().folder).toBe("Store");
+    scenariosMoved("Store", "All/Store", true);
+    expect(tab().folder).toBe("All/Store");
+    // Called what the folder is called once the list is read again.
+    mocked.scenarios.mockResolvedValue([node("All", { folder: true, children: [node("All/Store", { name: "The store", folder: true, children: [node("All/Store/Checkout")] })] })]);
+    await refreshScenarios();
+    expect([tab().name, useScenarios.getState().loaded]).toEqual(["The store", true]);
+  });
 
   it("list the scenarios in their folders, and every scenario for the pickers", async () => {
     mocked.scenarios.mockResolvedValue(shop());

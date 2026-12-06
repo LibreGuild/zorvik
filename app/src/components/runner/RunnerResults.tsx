@@ -29,7 +29,8 @@ const OPEN_FAILED = 10;
 /** A step of a scenario that only holds or directs other steps (and did not fail): no verdict of its own. */
 const isFlow = (r: RunResult) => r.passed && !!r.step && FLOW_STEPS.has(r.step.kind);
 
-export function RunnerResults({ tabId, scenario = false }: { tabId: string; scenario?: boolean }) {
+/** `scenario`: the results are a scenario's steps; `folder`: those of a folder of scenarios, a row per scenario with its steps under it. */
+export function RunnerResults({ tabId, scenario = false, folder = false }: { tabId: string; scenario?: boolean; folder?: boolean }) {
   const run = useRunner((s) => s.runs[tabId]);
   const filter = useRunner((s) => s.filter[tabId] ?? "all");
   const groups = useMemo(() => (run ? groupResults(run.results, filter) : []), [run, filter]);
@@ -37,7 +38,11 @@ export function RunnerResults({ tabId, scenario = false }: { tabId: string; scen
   if (!run) {
     return (
       <div className="flex h-full items-center justify-center">
-        {scenario ? (
+        {folder ? (
+          <EmptyState icon={<Workflow size={28} strokeWidth={1.5} />} title="No runs yet">
+            Press <b className="font-medium text-fg">Run</b> ({modKey}+Enter) to run the scenarios one after the other. Each shows here with its steps under it.
+          </EmptyState>
+        ) : scenario ? (
           <EmptyState icon={<Workflow size={28} strokeWidth={1.5} />} title="No runs yet">
             Press <b className="font-medium text-fg">Run</b> ({modKey}+Enter) to go through the steps in order. Or run up to one step from its row, look at what came
             back, and build the next step from it.
@@ -88,7 +93,7 @@ export function RunnerResults({ tabId, scenario = false }: { tabId: string; scen
         {groups.slice(0, limit).map((g, i) => {
           const open = groups.length <= 3 || (live && i === groups.length - 1) || (g.failed > 0 && failedOpen++ < OPEN_FAILED);
           // Keyed by the filter too: rows are listed by position, their open state must not move to another result.
-          return <Iteration key={`${filter}:${g.iteration}`} group={g} count={run.iterations} open={open} runId={run.runId} scenario={scenario} />;
+          return <Iteration key={`${filter}:${g.iteration}`} group={g} count={run.iterations} open={open} runId={run.runId} scenario={scenario} folder={folder} />;
         })}
         {hidden > 0 && (
           <button className="rounded-xl border border-dashed border-line-strong py-1.5 text-[12px] text-accent hover:underline" onClick={() => setLimit((l) => l + GROUP_LIMIT)}>
@@ -157,26 +162,30 @@ const Iteration = memo(function Iteration({
   open: initiallyOpen,
   runId,
   scenario,
+  folder,
 }: {
   group: IterationGroup;
   count: number;
   open: boolean;
   runId: string;
   scenario: boolean;
+  folder: boolean;
 }) {
   const [open, setOpen] = useState<boolean | null>(null);
   const [all, setAll] = useState(false);
   const shown = open ?? initiallyOpen;
   const tests = group.testsPassed + group.testsFailed;
   const rows = all ? group.results : group.results.slice(0, ROW_LIMIT);
+  const scenarios = folder ? group.results.filter((r) => r.step?.kind === "scenario" && r.step.depth === 0).length : 0;
   const counted = scenario ? group.results.filter((r) => !isFlow(r)).length : group.results.length;
   const noun = scenario ? "step" : "request";
   return (
     <section className="overflow-hidden rounded-xl border border-line/80 bg-bg" data-testid="runner-iteration">
       <button className="flex h-9 w-full items-center gap-2 px-3 text-left text-[12.5px] hover:bg-hover/60" onClick={() => setOpen(!shown)} aria-expanded={shown}>
         <ChevronRight size={14} className={cx("shrink-0 text-faint transition-transform", shown && "rotate-90")} />
-        <span className="font-semibold text-fg">{count > 1 ? `Iteration ${group.iteration + 1}` : scenario ? "Steps" : "Requests"}</span>
+        <span className="font-semibold text-fg">{count > 1 ? `Iteration ${group.iteration + 1}` : folder ? "Scenarios" : scenario ? "Steps" : "Requests"}</span>
         <span className="tabular-nums text-faint">
+          {folder ? `${scenarios} ${scenarios === 1 ? "scenario" : "scenarios"} · ` : ""}
           {counted} {counted === 1 ? noun : `${noun}s`}
           {group.failed ? <span className="text-danger"> · {group.failed} failed</span> : null}
           {tests ? ` · tests ${group.testsPassed}/${tests}` : ""}
@@ -185,7 +194,7 @@ const Iteration = memo(function Iteration({
       {shown && (
         <div className="border-t border-line/60">
           {rows.map((r, i) => (
-            <ResultRow key={i} result={r} runId={runId} />
+            <ResultRow key={i} result={r} runId={runId} head={folder && r.step?.kind === "scenario" && r.step.depth === 0} />
           ))}
           {rows.length < group.results.length && (
             <button className="w-full border-t border-line/60 py-1.5 text-[12px] text-accent hover:underline" onClick={() => setAll(true)}>
@@ -198,7 +207,8 @@ const Iteration = memo(function Iteration({
   );
 });
 
-const ResultRow = memo(function ResultRow({ result: r, runId }: { result: RunResult; runId: string }) {
+/** `head`: a scenario of a folder's run, the row its steps are under. */
+const ResultRow = memo(function ResultRow({ result: r, runId, head = false }: { result: RunResult; runId: string; head?: boolean }) {
   const [open, setOpen] = useState(false);
   const t = testCounts(r);
   const problem = r.error ?? r.scriptErrors[0] ?? null;
@@ -211,7 +221,7 @@ const ResultRow = memo(function ResultRow({ result: r, runId }: { result: RunRes
   return (
     <div className="border-b border-line/50 last:border-b-0" data-testid="runner-result">
       <button
-        className={cx("flex min-h-[34px] w-full items-center gap-2 px-3 py-1 text-left", expandable && "hover:bg-hover/60", flow && "min-h-[28px]")}
+        className={cx("flex min-h-[34px] w-full items-center gap-2 px-3 py-1 text-left", expandable && "hover:bg-hover/60", flow && !head && "min-h-[28px]", head && "bg-panel-2/50")}
         style={step?.depth ? { paddingLeft: 12 + step.depth * 18 } : undefined}
         onClick={() => expandable && setOpen(!open)}
         aria-expanded={expandable ? open : undefined}
@@ -233,7 +243,7 @@ const ResultRow = memo(function ResultRow({ result: r, runId }: { result: RunRes
           <span className="shrink-0 rounded bg-panel-2 px-1 py-px text-[9.5px] font-bold uppercase tracking-wide text-muted">{stepLabel(step.kind)}</span>
         ) : null}
         <div className="min-w-0 flex-1">
-          <div className={cx("truncate text-[12.5px]", flow ? "text-muted" : "text-fg")} title={r.path || r.name}>
+          <div className={cx("truncate text-[12.5px]", head ? "font-semibold text-fg" : flow ? "text-muted" : "text-fg")} title={r.path || r.name}>
             {r.name}
             {step?.note && <span className="text-faint"> · {step.note}</span>}
           </div>

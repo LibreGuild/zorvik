@@ -647,10 +647,20 @@ docs: Buys what is in stock and deletes the cart afterwards.
 | Field | Default | Meaning |
 |---|---|---|
 | `request` | | Request path relative to `requests/`. |
+| `change` | | What this step sends differently from the saved request (below). |
 | `inputs` | `[]` | `key`, `value`, `enabled`: values for this step only, over every other variable. |
 | `outputs` | `[]` | Values of the response saved for the steps after it (below). |
 | `checks` | `[]` | What the response must be; each is a test (below). |
 | `retry` | | `times` (more tries when the step fails, up to 99) and `delayMs` (pause before each, default `0`). |
+
+`change`, every part with `{{variables}}` like the request itself:
+
+| Field | Meaning |
+|---|---|
+| `method` | Another method. |
+| `url` | Another URL, whole, with its query string. |
+| `headers[]` | `key`, `value`, `enabled`: each replaces the request's headers of that name (any case), or is added. |
+| `body` | Sent instead of the request's body: the same fields as a request's `body` (`type`, `text`, `form`, …). |
 
 `outputs[]`:
 

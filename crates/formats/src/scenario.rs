@@ -8,6 +8,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+use crate::model::{Body, KeyValue, Request};
+
 fn yes() -> bool {
     true
 }
@@ -255,6 +257,62 @@ pub struct Retry {
     pub delay_ms: u64,
 }
 
+/// What a step sends differently from its saved request. The saved request is not changed;
+/// every part takes `{{variables}}` like the request itself.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RequestChange {
+    #[serde(default, deserialize_with = "text", skip_serializing_if = "String::is_empty")]
+    #[ts(optional, as = "Option<String>")]
+    pub method: String,
+    /// The whole URL, with its query string.
+    #[serde(default, deserialize_with = "text", skip_serializing_if = "String::is_empty")]
+    #[ts(optional, as = "Option<String>")]
+    pub url: String,
+    /// Each one replaces the request's headers of that name (any case), or is added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<KeyValue>>")]
+    pub headers: Vec<KeyValue>,
+    /// Sent instead of the request's body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub body: Option<Body>,
+}
+
+impl RequestChange {
+    pub fn is_empty(&self) -> bool {
+        self.method.trim().is_empty() && self.url.trim().is_empty() && self.headers.is_empty() && self.body.is_none()
+    }
+
+    /// The saved request with the changes laid over it.
+    pub fn apply(&self, saved: &Request) -> Request {
+        let mut request = saved.clone();
+        if !self.method.trim().is_empty() {
+            request.method = self.method.trim().to_string();
+        }
+        if !self.url.trim().is_empty() {
+            request.url = self.url.trim().to_string();
+            // The saved URL's switched-off params and descriptions belong to the saved URL.
+            request.disabled_params.clear();
+            request.param_descriptions.clear();
+        }
+        for header in self.headers.iter().filter(|h| h.enabled && !h.key.trim().is_empty()) {
+            // Several rows of one name stay several headers: only the saved ones go.
+            request.headers.retain(|h| !h.key.trim().eq_ignore_ascii_case(header.key.trim()));
+        }
+        request.headers.extend(self.headers.iter().filter(|h| h.enabled && !h.key.trim().is_empty()).cloned());
+        if let Some(body) = &self.body {
+            request.body = body.clone();
+        }
+        request
+    }
+}
+
+fn no_change(change: &Option<Box<RequestChange>>) -> bool {
+    change.as_ref().is_none_or(|change| change.is_empty())
+}
+
 /// Send a saved request.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -262,6 +320,10 @@ pub struct Retry {
 pub struct StepRequest {
     /// Request path relative to `requests/`.
     pub request: String,
+    /// What this step sends differently from the saved request (another body, URL, method, headers).
+    #[serde(default, skip_serializing_if = "no_change")]
+    #[ts(optional)]
+    pub change: Option<Box<RequestChange>>,
     /// Values for this step only (they win over every other variable).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<Vec<StepValue>>")]
@@ -1000,6 +1062,43 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_change_is_laid_over_the_saved_request() {
+        let yaml = r#"
+name: Orders
+steps:
+  - type: request
+    request: Order.yaml
+    change:
+      method: put
+      url: "{{base}}/orders/9?full=1"
+      headers:
+        - { key: content-type, value: text/plain }
+        - { key: X-Off, value: no, enabled: false }
+      body: { type: text, text: hello }
+  - type: request
+    request: Order.yaml
+    change: { url: "", headers: [] }
+"#;
+        let scenario: Scenario = serde_yaml_ng::from_str(yaml).unwrap();
+        let StepAction::Request(step) = &scenario.steps[0].action else { panic!() };
+        let mut saved = Request::new("Order", crate::model::RequestKind::Http);
+        saved.url = "{{base}}/orders?page=2".into();
+        saved.disabled_params = vec![KeyValue::new("off", "1")];
+        saved.headers = vec![KeyValue::new("Content-Type", "application/json"), KeyValue::new("X-Keep", "1")];
+        saved.body = Body { body_type: crate::model::BodyType::Json, text: "{}".into(), ..Default::default() };
+        let sent = step.change.as_ref().unwrap().apply(&saved);
+        assert_eq!((sent.method.as_str(), sent.url.as_str()), ("put", "{{base}}/orders/9?full=1"));
+        assert!(sent.disabled_params.is_empty());
+        let headers: Vec<(&str, &str)> = sent.headers.iter().map(|h| (h.key.as_str(), h.value.as_str())).collect();
+        assert_eq!(headers, [("X-Keep", "1"), ("content-type", "text/plain")]);
+        assert_eq!((sent.body.body_type, sent.body.text.as_str()), (crate::model::BodyType::Text, "hello"));
+        assert_eq!(saved.body.text, "{}");
+        // A change that says nothing is not written.
+        let back = serde_yaml_ng::to_string(&scenario).unwrap();
+        assert_eq!(back.matches("change:").count(), 1, "{back}");
+    }
 
     #[test]
     fn yaml_round_trip_and_defaults() {

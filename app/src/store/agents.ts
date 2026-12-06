@@ -240,6 +240,9 @@ onEvent((e) => {
       // Its tab shows the run live (the scenario as saved: that is what the agent runs).
       if (following()) void openScenario(ev.id, { activate: !typing() }).then((tabId) => tabId && attachRun(tabId, ev.run));
       return;
+    case "scenarioFolderRun":
+      if (following()) attachRun(openRunner(ev.folder, ev.run.name, { activate: !typing(), scenarios: true }), ev.run);
+      return;
     case "stream":
       if (following()) void attachStream(ev.path, ev.request, ev.connId, ev.opened, "Connected by an AI agent", !typing());
       return;

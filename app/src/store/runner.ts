@@ -156,9 +156,17 @@ export interface IterationGroup {
   testsFailed: number;
 }
 
-/** Results by iteration (in order), with counts; `filter` keeps failed results only. */
+/** A folder's run: the row of a scenario (`3`) or of one of its times (`3/0`), which its steps are under. */
+const isHead = (r: RunResult) => !!r.step && /^\d+(\/\d+)?$/.test(r.step.path);
+
+/**
+ * Results by iteration (in order), with counts; `filter` keeps failed results only, and in a
+ * folder's run the rows of the scenarios they belong to.
+ */
 export function groupResults(results: RunResult[], filter: ResultFilter = "all"): IterationGroup[] {
   const groups: IterationGroup[] = [];
+  // Head rows not listed yet, outer first.
+  let heads: RunResult[] = [];
   for (const r of results) {
     let g = groups[groups.length - 1];
     if (!g || g.iteration !== r.iteration) {
@@ -169,7 +177,14 @@ export function groupResults(results: RunResult[], filter: ResultFilter = "all")
     g.testsPassed += t.passed;
     g.testsFailed += t.failed;
     if (!r.passed) g.failed++;
-    if (filter === "all" || !r.passed) g.results.push(r);
+    if (filter === "all") g.results.push(r);
+    else if (r.passed) {
+      if (isHead(r)) heads = [...heads.filter((h) => h.step!.depth < r.step!.depth), r];
+    } else {
+      if (isHead(r)) heads = heads.filter((h) => h.step!.depth < r.step!.depth);
+      g.results.push(...heads, r);
+      heads = [];
+    }
   }
   return filter === "all" ? groups : groups.filter((g) => g.results.length);
 }
@@ -563,7 +578,8 @@ function finish(tabId: string, runId: string, summary: RunSummary) {
     runs: { ...s.runs, [tabId]: { ...run, summary, stopping: false } },
     active: s.active === tabId ? null : s.active,
   }));
-  const scenario = isScenarioTab(useTabs.getState().tabs.find((t) => t.id === tabId));
+  const tab = useTabs.getState().tabs.find((t) => t.id === tabId);
+  const scenario = isScenarioTab(tab) || (isRunnerTab(tab) && !!tab.scenarios);
   const { tone, title, detail } = finishedMessage(run.name, summary, scenario ? "step" : "request");
   toast(tone, title, detail);
   for (const h of finishedHandlers) h(tabId);

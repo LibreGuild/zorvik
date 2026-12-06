@@ -300,6 +300,11 @@ export const api = {
    */
   runScenario: (id: string, scenario: Scenario, part: { to?: string; only?: string } = {}) =>
     call<RunStarted>("scenario.run", { id, scenario, ...part }),
+  /**
+   * Run every scenario in a folder of scenarios ("" = all of them) as saved, one after the other.
+   * Events `runner {runId}`; stop with `stopRun`.
+   */
+  runScenarioFolder: (folder: string) => call<RunStarted>("scenario.runFolder", { folder }),
   /** The value an "ask" step of a run waits for (null: none, the step fails). */
   answerScenario: (runId: string, value: string | null) => call<null>("scenario.answer", { runId, value }),
   /** The values the last run of a scenario left (kept in memory, secret ones hidden). */

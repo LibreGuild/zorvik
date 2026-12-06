@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 use zorvik_api::runner::{self, RunPlan, RunResult, RunSummary};
-use zorvik_api::scenario::{self, ScenarioPlan};
+use zorvik_api::scenario::{self, FolderItem, ScenarioPlan};
 use zorvik_api::{ScriptVars, SendContext, values_of};
 use zorvik_engine::Client;
 use zorvik_load::{DataRow, LoadEvent, PhaseSummary, Plan, PlanTarget, Render, RequestSource, Summary, UserVars};
@@ -135,6 +135,11 @@ struct RunArgs {
     /// --data and --iterations replace the scenario's.
     #[arg(short, long, value_name = "NAME", conflicts_with_all = ["folder", "delay", "bail"])]
     scenario: Option<String>,
+    /// Run every scenario in a folder of scenarios (its path under scenarios/ such as Shop; "" = all
+    /// of them), one after the other. Each runs as it does alone, with its own data file and times,
+    /// and one that fails doesn't stop the others.
+    #[arg(long, value_name = "FOLDER", conflicts_with_all = ["folder", "scenario", "delay", "bail", "data", "iterations"])]
+    scenario_folder: Option<String>,
     /// Set a variable (highest precedence), e.g. --var token=abc. Repeatable.
     #[arg(long = "var", value_name = "KEY=VALUE")]
     vars: Vec<String>,
@@ -296,12 +301,17 @@ async fn run(args: RunArgs) -> ExitCode {
         },
         None => None,
     };
-    let what = match &args.scenario {
-        Some(wanted) => match scenario_plan(&ws, wanted, &args, data, secrets) {
+    let what = match (&args.scenario, &args.scenario_folder) {
+        (Some(wanted), _) => match find_scenario(&ws, wanted).and_then(|s| scenario_plan(&ws, s, &args, data, secrets))
+        {
             Ok(plan) => What::Scenario(Box::new(plan)),
             Err(e) => return fail(e),
         },
-        None => {
+        (None, Some(folder)) => match scenario_folder(&ws, folder, &args, secrets) {
+            Ok((name, items)) => What::Scenarios(name, items),
+            Err(e) => return fail(e),
+        },
+        (None, None) => {
             let (name, items) = match runner::collect(&ws, args.folder.as_deref().unwrap_or_default(), None) {
                 Ok(found) => found,
                 Err(e) => return fail(e),
@@ -322,6 +332,7 @@ async fn run(args: RunArgs) -> ExitCode {
     let iterations = match &what {
         What::Folder(plan) => plan.iterations,
         What::Scenario(plan) => plan.iterations,
+        What::Scenarios(..) => 1,
     };
 
     let mut settings = Settings::default();
@@ -382,13 +393,16 @@ async fn run(args: RunArgs) -> ExitCode {
             .await
         }
         What::Scenario(plan) => Box::pin(scenario::run(&cx, plan, &vars, &cancel, print)).await.report,
+        What::Scenarios(name, items) => {
+            Box::pin(scenario::run_folder(&cx, name, items, &vars, &cancel, print)).await.report
+        }
     };
 
     let mut code = run_exit_code(&report.summary);
     if args.json {
         out(&serde_json::to_string_pretty(&report).unwrap_or_default());
     } else {
-        print_run_summary(&report.summary, matches!(what, What::Scenario(_)), &paint);
+        print_run_summary(&report.summary, !matches!(what, What::Folder(_)), &paint);
     }
     if let Some(path) = &args.junit
         && let Err(e) = std::fs::write(path, runner::junit_xml(&report))
@@ -403,6 +417,8 @@ async fn run(args: RunArgs) -> ExitCode {
 enum What {
     Folder(RunPlan),
     Scenario(Box<ScenarioPlan>),
+    /// A folder of scenarios: its name and their plans.
+    Scenarios(String, Vec<FolderItem>),
 }
 
 /// A saved scenario by id (its path under scenarios/, `Shop/Checkout`) or name, ignoring case.
@@ -440,12 +456,11 @@ fn find_scenario(ws: &Workspace, wanted: &str) -> Result<Scenario, String> {
 /// (`--data` rows, else the scenario's own data file, read like the app reads it).
 fn scenario_plan(
     ws: &Workspace,
-    wanted: &str,
+    scenario: Scenario,
     args: &RunArgs,
     data: Option<Vec<runner::DataRow>>,
     secrets: Vec<(String, String)>,
 ) -> Result<ScenarioPlan, String> {
-    let scenario = find_scenario(ws, wanted)?;
     if scenario.steps.iter().chain(&scenario.always).all(|step| !step.enabled) {
         return Err(format!("scenario '{}' has no steps to run", scenario.name));
     }
@@ -469,6 +484,42 @@ fn scenario_plan(
         secrets,
         ..Default::default()
     })
+}
+
+/// The plans for `--scenario-folder`: every scenario in the folder and in its folders, in
+/// sidebar order. One that can't run is reported by the run, and the others still run.
+fn scenario_folder(
+    ws: &Workspace,
+    folder: &str,
+    args: &RunArgs,
+    secrets: Vec<(String, String)>,
+) -> Result<(String, Vec<FolderItem>), String> {
+    let tree = ws.scenario_tree().map_err(|e| e.message)?;
+    let folder = folder.trim().trim_matches('/');
+    let Some((name, nodes)) = scenario::folder_scenarios(&tree, folder) else {
+        let folders = ws.scenario_folders().map_err(|e| e.message)?;
+        return Err(match folders.is_empty() {
+            true => format!("folder '{folder}' not found: this workspace has no folders of scenarios"),
+            false => format!("folder '{folder}' not found (there are: {})", folders.join(", ")),
+        });
+    };
+    if nodes.is_empty() {
+        return Err(format!("'{name}' has no scenarios to run"));
+    }
+    let items = nodes
+        .into_iter()
+        .map(|node| {
+            let plan = match &node.error {
+                Some(error) => Err(format!("The scenario can't be read: {error}")),
+                None => ws
+                    .read_scenario(&node.id)
+                    .map_err(|e| format!("The scenario can't be read: {}", e.message))
+                    .and_then(|scenario| scenario_plan(ws, scenario, args, None, secrets.clone())),
+            };
+            FolderItem { id: node.id.clone(), name: node.name.clone(), plan }
+        })
+        .collect();
+    Ok((name, items))
 }
 
 /// A data file given on the command line (relative to the current folder).

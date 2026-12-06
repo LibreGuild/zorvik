@@ -44,6 +44,15 @@ fn condition_schema(description: &str) -> Value {
     })
 }
 
+/// What a request step sends differently from its saved request.
+fn change_schema(properties: Value) -> Value {
+    let mut schema = obj(properties, &[]);
+    schema["description"] = json!(
+        "request: what this step sends differently from the saved request, which stays as it is. Use it when steps send the same request with another body (the whole body is replaced), URL, method or headers. Every part takes {{variables}}; for a value worked out with JavaScript, give it as an input and use its {{name}} here."
+    );
+    schema
+}
+
 const OPS: [&str; 15] = [
     "equals",
     "notEquals",
@@ -74,6 +83,12 @@ fn scenario_schema() -> Value {
             "enabled": { "type": "boolean", "description": "false: left out of runs." },
             "continueOnFailure": { "type": "boolean", "description": "Go on with the next step when this one fails (the run still fails)." },
             "request": string("request: the request's path as list_requests shows it, e.g. \"Cart/Create cart.yaml\"."),
+            "change": change_schema(json!({
+                "method": string("Another HTTP method."),
+                "url": string("Another URL, whole, with its query string."),
+                "headers": { "type": "array", "description": "Each replaces the request's headers of that name, or is added.", "items": obj(json!({ "key": { "type": "string" }, "value": { "type": "string" }, "enabled": { "type": "boolean" } }), &["key", "value"]) },
+                "body": super::request_schema()["properties"]["body"].clone(),
+            })),
             "inputs": values_schema("request, scenario: values for this step only; they win over every other variable, so the request's own {{name}} takes them. In a scenario step: the values the other scenario starts with."),
             "outputs": {
                 "type": "array",
@@ -139,7 +154,7 @@ fn scenario_schema() -> Value {
 /// The fields a step of each type takes (besides the ones every step has).
 fn step_fields(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
-        "request" => &["request", "inputs", "outputs", "checks", "retry"],
+        "request" => &["request", "change", "inputs", "outputs", "checks", "retry"],
         "if" => &["when", "steps", "elseIf", "else"],
         "forEach" => &["list", "as", "steps"],
         "repeat" => &["times", "until", "delayMs", "steps"],
@@ -192,6 +207,20 @@ fn unknown_fields(scenario: &Value) -> Vec<String> {
                     list(step.get("checks"), &format!("{at}.checks"), &["from", "path", "op", "value", "enabled"], out);
                     if let Some(retry) = step.get("retry") {
                         object(retry, &format!("{at}.retry"), &["times", "delayMs"], out);
+                    }
+                    if let Some(change) = step.get("change") {
+                        let at = format!("{at}.change");
+                        object(change, &at, &["method", "url", "headers", "body"], out);
+                        list(
+                            change.get("headers"),
+                            &format!("{at}.headers"),
+                            &["key", "value", "enabled", "description"],
+                            out,
+                        );
+                        if let Some(body) = change.get("body") {
+                            let known = ["type", "text", "contentType", "form", "multipart", "file", "graphql"];
+                            object(body, &format!("{at}.body"), &known, out);
+                        }
                     }
                 }
                 "if" => {
@@ -283,16 +312,17 @@ pub(super) fn defs() -> Vec<Def> {
         Def {
             name: "run_scenario",
             title: "Run a scenario",
-            description: "Run a saved scenario and return its summary, what each step did (the values it saved too) and the failures. The scenario's tab shows it live. Still running after waitSeconds: poll with get_run_status; stop it with stop_collection_run.",
+            description: "Run a saved scenario (`name`), or every scenario in a folder one after the other (`folder`), and return the summary, what each step did (the values it saved too) and the failures. In a folder's run each scenario runs as it does alone (its own values, data file and times), one that fails doesn't stop the others, and its steps' paths follow its number (\"0>steps/1\"). A tab shows the run live. Still running after waitSeconds: poll with get_run_status; stop it with stop_collection_run.",
             schema: obj(
                 json!({
-                    "name": { "type": "string" },
+                    "name": string("The scenario: its name, or its id (list_scenarios) when several have the name."),
+                    "folder": string("Instead of name: a folder's id (list_scenarios `folders`) to run every scenario in it and in its folders; \"\" runs every scenario of the workspace."),
                     "variables": { "type": "object", "description": "Values for this run, {name: value}: they win over the scenario's own values and every other variable, and answer its ask steps.", "additionalProperties": { "type": "string" } },
                     "toStep": string("Run from the start up to and including this step, e.g. \"steps/2\" (the third step) or \"steps/2/steps/0\" (the first step inside it). The clean-up steps don't run."),
                     "onlyStep": string("Run only this step, with the values the last run left."),
                     "waitSeconds": wait_schema(),
                 }),
-                &["name"],
+                &[],
             ),
             read_only: false,
             destructive: false,
@@ -473,7 +503,9 @@ impl Api {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct A {
+            #[serde(default)]
             name: String,
+            folder: Option<String>,
             #[serde(default)]
             variables: BTreeMap<String, String>,
             to_step: Option<String>,
@@ -482,21 +514,19 @@ impl Api {
         }
         let a: A = c.args()?;
         let ws = self.agent_ws()?;
-        let (id, scenario) = self.find_scenario(&ws, &a.name)?;
-        // Every request it can send, those of the scenarios it runs too.
-        let (requests, _) = crate::scenario::collect(&ws, &scenario);
-        let mut paths: Vec<&String> = requests.keys().collect();
-        paths.sort();
-        let mut hosts = Vec::new();
-        for path in paths {
-            if let Ok(request) = &requests[path].request {
-                for host in self.request_hosts(&ws, request, Some(path)) {
-                    if !hosts.contains(&host) {
-                        hosts.push(host);
-                    }
-                }
+        if let Some(folder) = &a.folder {
+            if !a.name.trim().is_empty() || a.to_step.is_some() || a.only_step.is_some() {
+                return Err(Fail::Invalid(
+                    "Give name (one scenario) or folder (every scenario in it), not both".into(),
+                ));
             }
+            return self.run_scenario_folder(c, &ws, folder, a.variables, a.wait_seconds).await;
         }
+        if a.name.trim().is_empty() {
+            return Err(Fail::Invalid("Give name (a scenario) or folder (every scenario in it)".into()));
+        }
+        let (id, scenario) = self.find_scenario(&ws, &a.name)?;
+        let hosts = self.scenario_hosts(&ws, &[&scenario]);
         let what = format!("Run scenario “{}” ({})", scenario.name, plural(scenario.step_count() as usize, "step"));
         let guard = self.gate_traffic(c, &what, hosts).await?;
         // The run takes the call's scope (approved hosts, no files outside the workspace) along.
@@ -520,6 +550,60 @@ impl Api {
             done.value["values"] = super::redact_value(&json!(self.scenario_values(&id)), &redactor);
         }
         Ok(done.at(target))
+    }
+}
+
+impl Api {
+    /// Every host the scenarios can send to: their requests as saved and as steps change
+    /// them, those of the scenarios they run too.
+    fn scenario_hosts(&self, ws: &Workspace, scenarios: &[&Scenario]) -> Vec<String> {
+        let mut hosts = Vec::new();
+        for scenario in scenarios {
+            let (requests, called) = crate::scenario::collect(ws, scenario);
+            let mut paths: Vec<&String> = requests.keys().collect();
+            paths.sort();
+            let saved = paths.into_iter().filter_map(|path| Some((path.clone(), requests[path].request.clone().ok()?)));
+            for (path, request) in saved.chain(crate::scenario::changed_requests(scenario, &requests, &called)) {
+                for host in self.request_hosts(ws, &request, Some(&path)) {
+                    if !hosts.contains(&host) {
+                        hosts.push(host);
+                    }
+                }
+            }
+        }
+        hosts
+    }
+
+    /// Run every scenario of a folder, one after the other.
+    async fn run_scenario_folder(
+        &self,
+        c: &Call<'_>,
+        ws: &Workspace,
+        folder: &str,
+        variables: BTreeMap<String, String>,
+        wait_seconds: Option<u64>,
+    ) -> Outcome {
+        let Some(folder) = folder_id(ws, folder)? else {
+            return Err(Fail::Invalid(format!("There is no folder '{folder}' of scenarios (list_scenarios)")));
+        };
+        let tree = ws.scenario_tree()?;
+        let (name, nodes) = crate::scenario::folder_scenarios(&tree, &folder).unwrap_or_default();
+        if nodes.is_empty() {
+            return Err(Fail::Invalid(format!("'{name}' has no scenarios to run")));
+        }
+        // One that can't be read is reported by the run.
+        let scenarios: Vec<Scenario> = nodes.iter().filter_map(|node| ws.read_scenario(&node.id).ok()).collect();
+        let hosts = self.scenario_hosts(ws, &scenarios.iter().collect::<Vec<_>>());
+        let what = format!("Run the {} in “{name}”", plural(nodes.len(), "scenario"));
+        let guard = self.gate_traffic(c, &what, hosts).await?;
+        let params = crate::scenario::FolderParams { folder: folder.clone(), variables };
+        let started = crate::agents::with_guard(guard, Box::pin(self.scenario_folder_start(params))).await?;
+        self.emit_agent(AgentEvent::ScenarioFolderRun { folder, run: started.clone() });
+        let mut done = self.wait_run(c, &started.run_id, wait_seconds).await?;
+        if let Some(report) = self.finished_run(&started.run_id) {
+            done.value["steps"] = super::redact_value(&step_results(&report), &self.redactor(ws));
+        }
+        Ok(done)
     }
 }
 
